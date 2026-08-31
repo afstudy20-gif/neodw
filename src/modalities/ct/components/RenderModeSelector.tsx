@@ -17,6 +17,21 @@ import {
   exposureToDensity,
 } from './drr';
 import { buildThresholdMask } from './isoMask';
+import {
+  SMOOTHING_LEVELS,
+  buildSmoothedVolume,
+  estimateSmoothedVolumeBytes,
+  releaseSmoothedVolumes,
+  type SmoothingLevel,
+} from '../core/smoothedVolume';
+import { captureVolumeAppearance, restoreVolumeAppearance } from '../core/volumeAppearance';
+import { findLargestComponentSeed } from '../core/autoSeed';
+import {
+  clipBoxToIndexBounds,
+  coarseContentBounds,
+  parallelScaleForOrientedBounds,
+  type IndexBounds,
+} from '../core/contentBounds';
 import { marchingCubesBinary } from '../la/marchingCubes';
 import { meshToBinarySTL, downloadBlob } from '../la/stlExport';
 import {
@@ -71,6 +86,26 @@ const SHADING_PRESETS = {
 };
 
 type ShadingPreset = keyof typeof SHADING_PRESETS;
+
+const PANEL_EXPANDED_KEY = 'neodw.ct.vol3dToolsExpanded';
+
+/**
+ * Above this the voxel counts as content rather than air, lung or table foam.
+ *
+ * −150 HU, not −300: the scalpel and region grow leave everything at or below
+ * SCALPEL_TISSUE_MIN_HU (−200 HU) untouched, so a −300 floor would count the
+ * leftover noise scattered across an already-isolated volume as content and the
+ * "fit" would still frame the whole scan. Fat starts around −100, so nothing
+ * real is lost.
+ */
+const BODY_THRESHOLD_HU = -150;
+
+const SMOOTHING_OPTIONS: { key: SmoothingLevel; label: string; description: string }[] = [
+  { key: 'off', label: 'Off', description: 'Raw voxels — sharpest, but CT noise shows as speckle' },
+  { key: 'light', label: 'Light', description: '0.6 mm Gaussian — takes the grain off, keeps fine vessels' },
+  { key: 'medium', label: 'Medium', description: '1.0 mm Gaussian — workstation-like clean surfaces' },
+  { key: 'strong', label: 'Strong', description: '1.6 mm Gaussian — smoothest, softens small vessels' },
+];
 
 interface Props {
   renderingEngineId: string;
@@ -128,6 +163,24 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   const [mode, setMode] = useState<RenderMode>('cardiac3');
   const [shadingPreset, setShadingPreset] = useState<ShadingPreset>('cinematic');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  // The tool deck is an overlay on the 3D viewport; fully expanded it covers
+  // roughly 40% of it. Start collapsed so the volume gets the screen, and
+  // remember whichever way the user leaves it.
+  const [panelExpanded, setPanelExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PANEL_EXPANDED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PANEL_EXPANDED_KEY, panelExpanded ? '1' : '0');
+    } catch {
+      /* private mode — the preference just won't persist */
+    }
+  }, [panelExpanded]);
 
   useEffect(() => {
     (window as any).cornerstone = cornerstone;
@@ -157,6 +210,28 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     const engine = cornerstone.getRenderingEngine(renderingEngineId);
     return engine?.getViewport('volume3d') as cornerstone.Types.IVolumeViewport | undefined;
   };
+
+  // ── VR noise smoothing ──
+  // The 3D viewport may be showing a Gaussian-smoothed copy of the study while
+  // the MPR viewports keep the original voxels. Every voxel-level 3D tool
+  // (scalpel, region grow, HU crop, mesh export, DRR) has to read and write the
+  // volume that is actually on screen, so they all resolve it through
+  // `activeVolumeIdRef` instead of capturing the `volumeId` prop.
+  const [smoothing, setSmoothing] = useState<SmoothingLevel>('off');
+  const [smoothingStatus, setSmoothingStatus] = useState<string | null>(null);
+  const activeVolumeIdRef = useRef(volumeId);
+  const smoothingBuildRef = useRef<{ aborted: boolean } | null>(null);
+
+  useEffect(() => {
+    activeVolumeIdRef.current = volumeId;
+    setSmoothing('off');
+    setSmoothingStatus(null);
+  }, [volumeId]);
+
+  const getActiveVolume = useCallback(
+    () => cornerstone.cache.getVolume(activeVolumeIdRef.current) as any,
+    []
+  );
 
   // Cornerstone's applyPreset() sets FAST_LINEAR interpolation on every
   // viewport.setProperties({ preset }) call, silently overriding the true
@@ -239,6 +314,93 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     setShadingPreset('standard'); // Mark as custom
     applyShading(newAmb, newDiff, newSpec, newSpecPow);
   };
+
+  // Swap the volume the 3D viewport renders. setVolumes() rebuilds the actor
+  // from preset defaults and re-frames the camera, so the current look and view
+  // are captured first and replayed afterwards — the swap must be invisible
+  // apart from the voxels being sampled.
+  const bind3dVolume = useCallback(
+    async (targetVolumeId: string) => {
+      const viewport = getViewport3d();
+      if (!viewport) return;
+
+      const appearance = captureVolumeAppearance(viewport.getDefaultActor()?.actor as any);
+      const camera = viewport.getCamera();
+
+      await (viewport as any).setVolumes([{ volumeId: targetVolumeId }]);
+      activeVolumeIdRef.current = targetVolumeId;
+
+      const actor = viewport.getDefaultActor()?.actor as any;
+      if (appearance) {
+        restoreVolumeAppearance(actor, appearance);
+      } else {
+        const presetInfo = PRESETS.find((p) => p.key === mode);
+        if (presetInfo) viewport.setProperties({ preset: presetInfo.preset });
+        applyShading(ambient, diffuse, specular, specularPower);
+      }
+
+      viewport.setCamera(camera);
+      reassert3dQuality();
+      viewport.render();
+    },
+    [mode, ambient, diffuse, specular, specularPower, reassert3dQuality, applyShading]
+  );
+
+  const applySmoothing = useCallback(
+    async (level: SmoothingLevel) => {
+      // Abandon a build still walking the slices — its result is stale now.
+      if (smoothingBuildRef.current) smoothingBuildRef.current.aborted = true;
+      const signal = { aborted: false };
+      smoothingBuildRef.current = signal;
+      setSmoothing(level);
+
+      try {
+        if (level === 'off') {
+          setSmoothingStatus(null);
+          await bind3dVolume(volumeId);
+          releaseSmoothedVolumes(volumeId);
+          return;
+        }
+
+        const megabytes = Math.round(estimateSmoothedVolumeBytes(volumeId) / (1024 * 1024));
+        setSmoothingStatus(`Smoothing… (${megabytes} MB)`);
+
+        const smoothedId = await buildSmoothedVolume({
+          volumeId,
+          level,
+          signal,
+          onProgress: ({ phase, done, total }) => {
+            const label = phase === 'through-plane' ? 'Smoothing Z' : 'Smoothing XY';
+            setSmoothingStatus(`${label} ${Math.round((done / total) * 100)}%`);
+          },
+        });
+
+        if (signal.aborted) return;
+        if (!smoothedId) {
+          setSmoothingStatus(null);
+          return;
+        }
+
+        await bind3dVolume(smoothedId);
+        releaseSmoothedVolumes(volumeId, level);
+        setSmoothingStatus(null);
+      } catch (e) {
+        console.error('[Smoothing] Failed:', e);
+        setSmoothingStatus(e instanceof Error ? e.message : 'Smoothing failed');
+        setSmoothing('off');
+      }
+    },
+    [volumeId, bind3dVolume]
+  );
+
+  // Stop any in-flight build and hand back the ~0.5 GB a smoothed copy holds.
+  useEffect(
+    () => () => {
+      if (smoothingBuildRef.current) smoothingBuildRef.current.aborted = true;
+      releaseSmoothedVolumes(volumeId);
+    },
+    [volumeId]
+  );
 
   const handleSampleQuality = (value: number) => {
     setSampleQuality(value);
@@ -336,8 +498,12 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
   const SCENE_PRESETS = [
     { label: 'All', desc: 'Show everything', vis: { air: false, fat: true, soft: true, blood: true, bone: true } },
-    { label: 'Heart', desc: 'Only contrast-enhanced blood (heart, aorta, vessels)', vis: { air: false, fat: false, soft: false, blood: true, bone: false } },
-    { label: 'No Bone', desc: 'Hide bone, show soft tissue + contrast', vis: { air: false, fat: false, soft: true, blood: true, bone: false } },
+    // "bone: false" only drops the >500 HU cortical layer. Trabecular bone and
+    // rib ends live in the same 250–450 HU band as contrast-filled blood, so a
+    // transfer function cannot take the ribs out — Isolate ▸ Auto (connectivity)
+    // or the crop box is what actually removes them.
+    { label: 'Heart', desc: 'Contrast window only (60–500 HU) — ribs still show through; use Isolate ▸ Auto to remove them', vis: { air: false, fat: false, soft: false, blood: true, bone: false } },
+    { label: 'No Bone', desc: 'Hide cortical bone (>500 HU), show soft tissue + contrast', vis: { air: false, fat: false, soft: true, blood: true, bone: false } },
     { label: 'Lung', desc: 'Show lung parenchyma + airways', vis: { air: true, fat: false, soft: false, blood: false, bone: false } },
   ];
 
@@ -380,7 +546,10 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
   // Region Growing — flood fill from seed point within HU range
   const [regionGrowMode, setRegionGrowMode] = useState<'off' | 'picking'>('off');
-  const [regionGrowHuMin, setRegionGrowHuMin] = useState(100);
+  // 200 HU, not 100: in a contrast study myocardium and liver enhance into the
+  // 80–150 band, so a 100 HU floor lets the grow leak out of the blood pool and
+  // swallow half the scan instead of isolating the heart.
+  const [regionGrowHuMin, setRegionGrowHuMin] = useState(200);
   const [regionGrowHuMax, setRegionGrowHuMax] = useState(500);
   const [regionGrowStatus, setRegionGrowStatus] = useState('');
   const regionGrowSeedRef = useRef<[number, number, number] | null>(null);
@@ -465,7 +634,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       setScalpelHasBackup(true);
       return;
     }
-    const volume = cornerstone.cache.getVolume(volumeId) as any;
+    const volume = getActiveVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
     const dims = volume.imageData.getDimensions();
     const [nx, ny, nz] = dims;
@@ -509,7 +678,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       setScalpelHasBackup(false);
       return;
     }
-    const volume = cornerstone.cache.getVolume(volumeId) as any;
+    const volume = getActiveVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
     const vm = volume.voxelManager;
     
@@ -570,7 +739,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
     const viewport = getViewport3d();
     if (!viewport) return;
-    const volume = cornerstone.cache.getVolume(volumeId) as any;
+    const volume = getActiveVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
 
     saveVolumeBackup();
@@ -966,7 +1135,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       mapper.removeAllClippingPlanes();
 
       if (enabled) {
-        const volume = cornerstone.cache.getVolume(volumeId);
+        const volume = getActiveVolume();
         if (!volume?.imageData) return;
         const bounds = volume.imageData.getBounds(); // [xmin,xmax,ymin,ymax,zmin,zmax]
 
@@ -1043,10 +1212,15 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   // ── Region Growing: 3D flood fill from seed within HU range ──
   // Picks a seed from the 3D viewport click, runs BFS to find all connected
   // voxels in the HU range, then erases everything else.
-  const applyRegionGrow = useCallback((seedIJK: [number, number, number], minHU: number, maxHU: number) => {
+  const applyRegionGrow = useCallback((
+    seedIJK: [number, number, number],
+    minHU: number,
+    maxHU: number,
+    limit?: IndexBounds,
+  ) => {
     const viewport = getViewport3d();
     if (!viewport) return;
-    const volume = cornerstone.cache.getVolume(volumeId) as any;
+    const volume = getActiveVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
 
     saveVolumeBackup();
@@ -1070,6 +1244,27 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     const seedHU = scalarData[seedIdx];
     if (seedHU < minHU || seedHU > maxHU) {
       setRegionGrowStatus(`Seed HU=${seedHU} outside range [${minHU}, ${maxHU}]`);
+      return;
+    }
+
+    // The grow may be confined to a box. In a contrast study the blood pool
+    // physically touches bone — the aorta lies on the spine, intercostal
+    // vessels run onto the ribs — so an unbounded fill in the contrast window
+    // walks straight out of the heart and into the whole skeleton. Confining it
+    // to the crop box is what makes "isolate the heart" actually isolate it.
+    const loI = limit ? Math.max(0, limit.min[0]) : 0;
+    const hiI = limit ? Math.min(nx - 1, limit.max[0]) : nx - 1;
+    const loJ = limit ? Math.max(0, limit.min[1]) : 0;
+    const hiJ = limit ? Math.min(ny - 1, limit.max[1]) : ny - 1;
+    const loK = limit ? Math.max(0, limit.min[2]) : 0;
+    const hiK = limit ? Math.min(nz - 1, limit.max[2]) : nz - 1;
+
+    if (
+      seedIJK[0] < loI || seedIJK[0] > hiI ||
+      seedIJK[1] < loJ || seedIJK[1] > hiJ ||
+      seedIJK[2] < loK || seedIJK[2] > hiK
+    ) {
+      setRegionGrowStatus('Seed is outside the crop box — turn the crop off or move it.');
       return;
     }
 
@@ -1098,7 +1293,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
       for (let d = 0; d < 6; d++) {
         const ni = i + dx[d], nj = j + dy[d], nk = k + dz[d];
-        if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || nk < 0 || nk >= nz) continue;
+        if (ni < loI || ni > hiI || nj < loJ || nj > hiJ || nk < loK || nk > hiK) continue;
         const nIdx = toIdx(ni, nj, nk);
         if (mask[nIdx]) continue;
         const hu = scalarData[nIdx];
@@ -1229,7 +1424,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       const worldTarget = (viewport as any).canvasToWorld?.([cx, cy]) as number[] | undefined;
       if (!worldTarget) { setRegionGrowStatus('Could not map click to world'); return; }
 
-      const volume = cornerstone.cache.getVolume(volumeId) as any;
+      const volume = getActiveVolume();
       if (!volume?.imageData) return;
       const imageData = volume.imageData;
       const vm = volume.voxelManager;
@@ -1307,6 +1502,56 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [regionGrowMode, volumeId, regionGrowHuMin, regionGrowHuMax, applyRegionGrow]);
+
+  // Pick the seed without asking the user to aim at anything.
+  //
+  // In a contrast study the chambers, aorta and great vessels are a single
+  // large connected blob while the ribs are dozens of small ones, so "the
+  // biggest connected thing inside the contrast window" is the heart — which is
+  // exactly the separation HU thresholding alone cannot make.
+  const autoIsolate = useCallback(() => {
+    const volume = getActiveVolume();
+    if (!volume?.imageData || !volume?.imageIds?.length) {
+      setRegionGrowStatus('Volume not ready');
+      return;
+    }
+
+    setRegionGrowMode('off');
+    setRegionGrowStatus('Finding the blood pool…');
+
+    const dimensions = volume.imageData.getDimensions() as [number, number, number];
+    const readSlice = (k: number) => {
+      const image = cornerstone.cache.getImage(volume.imageIds[k]) as any;
+      return image?.voxelManager?.getScalarData?.() ?? null;
+    };
+    const limit = (clipEnabled ? clipBoxToIndexBounds(volume.imageData, clipBox) : null) ?? undefined;
+
+    // Yield once so the status text paints before the search blocks the thread.
+    setTimeout(() => {
+      try {
+        const found = findLargestComponentSeed({
+          dimensions,
+          minHU: regionGrowHuMin,
+          maxHU: regionGrowHuMax,
+          readSlice,
+          bounds: limit,
+        });
+
+        if (!found) {
+          setRegionGrowStatus(
+            `Nothing connected inside ${regionGrowHuMin}–${regionGrowHuMax} HU — widen the range.`
+          );
+          return;
+        }
+
+        setRegionGrowStatus(`Seed [${found.seed.join(',')}] — growing…`);
+        applyRegionGrow(found.seed, regionGrowHuMin, regionGrowHuMax, limit);
+      } catch (e) {
+        console.error('[AutoIsolate] Failed:', e);
+        setRegionGrowStatus(e instanceof Error ? e.message : 'Auto seed failed');
+      }
+    }, 0);
+  }, [getActiveVolume, regionGrowHuMin, regionGrowHuMax, applyRegionGrow, clipEnabled, clipBox]);
 
   const BASE_COLOR = '20 -3024 0 0 0 67.0106 0.54902 0.25098 0.14902 251.105 0.882353 0.603922 0.290196 439.291 1 0.937033 0.954531 3071 0.827451 0.658824 1';
 
@@ -1441,7 +1686,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   // Uses the live HU window when enabled (else a bone+contrast default) and the
   // clip box when enabled — i.e. exactly what the 3D view is showing.
   const exportStl = useCallback(async () => {
-    const volume = cornerstone.cache.getVolume(volumeId) as any;
+    const volume = getActiveVolume();
     if (!volume?.imageData) { setStlStatus('No volume loaded'); return; }
     setStlBusy(true);
     setStlStatus('Building surface…');
@@ -1486,7 +1731,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   // (including on another machine). Prefer SeriesInstanceUID; fall back to volumeId.
   const seriesKey = useMemo(() => {
     try {
-      const volume = cornerstone.cache.getVolume(volumeId) as any;
+      const volume = getActiveVolume();
       const uid = volume?.metadata?.SeriesInstanceUID
         ?? volume?.imageIds?.[0]?.split('/').find((s: string) => /^\d+(\.\d+)+$/.test(s));
       return String(uid || volumeId);
@@ -1519,7 +1764,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   // technique as region-grow seeding). Returns world coords or null.
   const pickSurfacePoint = useCallback((cx: number, cy: number): Vec3 | null => {
     const viewport = getViewport3d();
-    const volume = cornerstone.cache.getVolume(volumeId) as any;
+    const volume = getActiveVolume();
     if (!viewport || !volume?.imageData) return null;
     const imageData = volume.imageData;
     const vm = volume.voxelManager;
@@ -1683,12 +1928,71 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     viewport.render();
   };
 
-  const reset3d = () => {
+  // Frame the patient, not the acquisition box.
+  //
+  // resetCamera() fits the volume bounds, which on a CT are mostly air, table
+  // and the reconstruction circle — the body ends up small and off-centre. This
+  // measures where the tissue actually is and fits that instead, falling back
+  // to the plain reset whenever the scan is unreadable or all air.
+  const reset3d = useCallback(() => {
     const viewport = getViewport3d();
     if (!viewport) return;
+
     viewport.resetCamera();
+
+    try {
+      const volume = getActiveVolume();
+      const imageData = volume?.imageData;
+      if (!imageData || !volume?.imageIds?.length) {
+        viewport.render();
+        return;
+      }
+
+      const dimensions = imageData.getDimensions() as [number, number, number];
+      const bounds = coarseContentBounds({
+        dimensions,
+        minHU: BODY_THRESHOLD_HU,
+        readSlice: (k: number) => {
+          const image = cornerstone.cache.getImage(volume.imageIds[k]) as any;
+          return image?.voxelManager?.getScalarData?.() ?? null;
+        },
+      });
+      if (!bounds) {
+        viewport.render();
+        return;
+      }
+
+      const low = imageData.indexToWorld(bounds.min) as [number, number, number];
+      const high = imageData.indexToWorld(bounds.max) as [number, number, number];
+      const centre = low.map((v, i) => (v + high[i]) / 2) as [number, number, number];
+      const size = low.map((v, i) => Math.abs(high[i] - v)) as [number, number, number];
+
+      const canvas = (viewport as any).canvas as HTMLCanvasElement | undefined;
+      const aspect = canvas && canvas.height > 0 ? canvas.width / canvas.height : 1;
+
+      const camera = viewport.getCamera();
+      const offset = camera.position && camera.focalPoint
+        ? (camera.position as number[]).map((p, i) => p - (camera.focalPoint as number[])[i])
+        : [0, -1, 0];
+
+      viewport.setCamera({
+        ...camera,
+        focalPoint: centre,
+        position: centre.map((c, i) => c + offset[i]) as [number, number, number],
+        parallelScale: parallelScaleForOrientedBounds({
+          worldSize: size,
+          // The camera looks from position toward the focal point.
+          viewDirection: [-offset[0], -offset[1], -offset[2]],
+          viewUp: (camera.viewUp as [number, number, number]) ?? [0, 0, 1],
+          aspect,
+        }),
+      });
+    } catch (e) {
+      console.warn('[Reset3D] Content fit failed, using the plain reset:', e);
+    }
+
     viewport.render();
-  };
+  }, [getActiveVolume]);
 
   // ── C-arm angle display from 3D camera orientation ──
   const [cameraAngle, setCameraAngle] = useState<{ laoRao: string; cranCaud: string } | null>(null);
@@ -1826,6 +2130,37 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
         <button className="render-mode-btn" onClick={() => zoom3d(0.2)} title="Zoom In 3D">+</button>
         <button className="render-mode-btn" onClick={() => zoom3d(-0.2)} title="Zoom Out 3D">-</button>
         <button className="render-mode-btn" onClick={reset3d} title="Reset 3D View">↺</button>
+        <div style={{ flex: 1 }} />
+        <button
+          className={`render-mode-btn ${panelExpanded ? 'active' : ''}`}
+          onClick={() => setPanelExpanded(!panelExpanded)}
+          title={panelExpanded ? 'Collapse the tool deck — give the volume the screen' : 'Expand the tool deck (scene, scalpel, isolate, crop, export)'}
+          style={{ fontSize: '10px', padding: '2px 8px' }}
+        >
+          {panelExpanded ? 'Tools ▾' : 'Tools ▸'}
+        </button>
+      </div>
+
+      {/* Noise smoothing row — 3D only, MPR keeps the raw voxels */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
+        <span style={{ fontSize: '10px', color: 'var(--text-muted)', width: 50, flexShrink: 0 }}>Smooth:</span>
+        {SMOOTHING_OPTIONS.map(o => (
+          <button
+            key={o.key}
+            className={`render-mode-btn ${smoothing === o.key ? 'active' : ''}`}
+            onClick={() => applySmoothing(o.key)}
+            disabled={smoothingStatus !== null}
+            title={`${o.description}${o.key === 'off' ? '' : ' — 3D only, MPR stays raw'}`}
+            style={{ fontSize: '10px', padding: '2px 6px' }}
+          >
+            {o.label}
+          </button>
+        ))}
+        {smoothingStatus && (
+          <span style={{ fontSize: '10px', color: 'var(--text-muted)', marginLeft: 6 }}>
+            {smoothingStatus}
+          </span>
+        )}
       </div>
 
       {/* Shading presets row (Cinematic) */}
@@ -1852,6 +2187,8 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
           ⚙
         </button>
       </div>
+
+      {panelExpanded && (<>
 
       {/* Advanced shading sliders (collapsible) */}
       {showAdvanced && (
@@ -2001,11 +2338,19 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
           >
             {regionGrowMode === 'picking' ? '[ Click to Seed... ]' : 'Seed'}
           </button>
+          <button
+            className="render-mode-btn"
+            onClick={autoIsolate}
+            title="Find the seed automatically — keeps the largest connected structure inside the HU range and erases the rest. Turn Crop on first: the aorta lies against the spine, so an unbounded grow follows the contrast onto the skeleton."
+            style={{ fontSize: '10px', padding: '2px 8px', fontWeight: 600 }}
+          >
+            Auto
+          </button>
           {/* Quick presets */}
-          <button className="render-mode-btn" onClick={() => { setRegionGrowHuMin(100); setRegionGrowHuMax(500); }}
-            title="Left atrium / ventricle (contrast blood 100-500 HU)" style={{ fontSize: '10px', padding: '2px 6px' }}>LA</button>
-          <button className="render-mode-btn" onClick={() => { setRegionGrowHuMin(150); setRegionGrowHuMax(600); }}
-            title="Aorta / great vessels (150-600 HU)" style={{ fontSize: '10px', padding: '2px 6px' }}>Aorta</button>
+          <button className="render-mode-btn" onClick={() => { setRegionGrowHuMin(200); setRegionGrowHuMax(500); }}
+            title="Left atrium / ventricle — contrast blood pool (200-500 HU). Staying above 200 keeps the grow out of enhancing myocardium." style={{ fontSize: '10px', padding: '2px 6px' }}>LA</button>
+          <button className="render-mode-btn" onClick={() => { setRegionGrowHuMin(250); setRegionGrowHuMax(600); }}
+            title="Aorta / great vessels — brighter opacified lumen (250-600 HU)" style={{ fontSize: '10px', padding: '2px 6px' }}>Aorta</button>
           <button className="render-mode-btn" onClick={() => { setRegionGrowHuMin(500); setRegionGrowHuMax(2000); }}
             title="Bone only (500-2000 HU)" style={{ fontSize: '10px', padding: '2px 6px' }}>Bone</button>
           <button className="render-mode-btn" onClick={undoScalpel}
@@ -2169,6 +2514,8 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
         <button className="render-mode-btn" onClick={() => setOrientationView('superior')} title="Superior view" style={{ fontSize: '10px', padding: '2px 6px' }}>Sup</button>
         <button className="render-mode-btn" onClick={() => setOrientationView('inferior')} title="Inferior view" style={{ fontSize: '10px', padding: '2px 6px' }}>Inf</button>
       </div>
+
+      </>)}
     </div>
   );
 }
