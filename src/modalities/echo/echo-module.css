@@ -379,3 +379,271 @@
   font-size: 13px;
   margin-bottom: 16px;
 }
+
+/* ── FleXray AI 60-Structure & Biomarker Panel ── */
+
+.flexray-panel {
+  background: rgba(97, 162, 226, 0.04);
+  border: 1px solid rgba(97, 162, 226, 0.22);
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 12px;
+}
+
+.flexray-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.flexray-header-row h3 {
+  margin-bottom: 0;
+  color: var(--nd-accent);
+}
+
+.flexray-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--nd-accent-soft);
+  color: var(--nd-accent);
+  border: 1px solid rgba(97, 162, 226, 0.35);
+}
+
+.flexray-run-btn {
+  background: var(--nd-accent-soft);
+  border-color: var(--nd-accent);
+  color: var(--nd-accent);
+  font-weight: 700;
+  padding: 7px 10px;
+}
+
+.flexray-run-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.flexray-meta-note {
+  font-size: 10.5px;
+  color: var(--nd-text-dim);
+  margin-top: 5px;
+  line-height: 1.35;
+}
+
+.flexray-progress-box {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--nd-bg);
+  border: 1px solid var(--nd-border);
+}
+
+.flexray-progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.flexray-progress-fill {
+  height: 100%;
+  background: var(--nd-accent);
+  transition: width 0.2s ease;
+}
+
+.flexray-error-box {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 107, 107, 0.12);
+  border: 1px solid rgba(255, 107, 107, 0.35);
+  color: #ff6b6b;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.flexray-slider-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.flexray-slider-group label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+  color: var(--nd-text-dim);
+}
+
+.flexray-slider-group input[type="range"] {
+  width: 100%;
+  accent-color: var(--nd-accent);
+  margin: 0;
+}
+
+.flexray-biomarker-cards {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.flexray-bio-card {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--nd-bg);
+  border: 1px solid var(--nd-border);
+  border-left-width: 3px;
+}
+
+.flexray-bio-card.grade-normal,
+.flexray-bio-card.severity-normal {
+  border-left-color: #51cf66;
+}
+
+.flexray-bio-card.grade-borderline,
+.flexray-bio-card.severity-mild,
+.flexray-bio-card.severity-moderate {
+  border-left-color: #ffd43b;
+}
+
+.flexray-bio-card.grade-cardiomegaly,
+.flexray-bio-card.severity-severe {
+  border-left-color: #ff6b6b;
+}
+
+.flexray-bio-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--nd-text-dim);
+  font-weight: 700;
+}
+
+.flexray-bio-val {
+  font-size: 16px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--nd-text);
+  margin: 1px 0;
+}
+
+.flexray-bio-sub {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--nd-accent);
+}
+
+.flexray-bio-detail {
+  font-size: 10px;
+  color: var(--nd-text-dim);
+  margin-top: 2px;
+}
+
+.flexray-link-btn {
+  background: transparent;
+  border: none;
+  color: var(--nd-accent);
+  font-size: 10px;
+  cursor: pointer;
+  padding: 0;
+  font-weight: 600;
+}
+
+.flexray-link-btn:hover {
+  text-decoration: underline;
+}
+
+.flexray-groups-list {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--nd-border);
+  border-radius: 6px;
+  background: var(--nd-bg);
+  padding: 4px;
+  margin-top: 4px;
+}
+
+.flexray-group-item {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  padding: 2px 0;
+}
+
+.flexray-group-item:last-child {
+  border-bottom: none;
+}
+
+.flexray-group-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 4px;
+}
+
+.flexray-group-toggle {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: transparent;
+  border: none;
+  color: var(--nd-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+
+.flexray-group-count {
+  font-size: 10px;
+  color: var(--nd-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.flexray-group-children {
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.flexray-struct-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.flexray-struct-row:hover,
+.flexray-struct-row.pinned {
+  background: var(--nd-bg-hover);
+}
+
+.flexray-color-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.flexray-struct-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flexray-struct-metric {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--nd-text-dim);
+}
+

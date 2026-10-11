@@ -6,6 +6,11 @@ import { loadEchoFiles, getDopplerSpectralRegion, revokeEchoBlobs, type EchoSeri
 import { PatientNameEditor } from '../../shared/components/PatientNameEditor';
 import { useTheme } from '../../theme/ThemeProvider';
 import { expandAndFilterDicom } from '../../shared/fileIntake';
+import {
+  FleXrayPanel,
+  FleXrayViewportOverlay,
+  type FleXraySharedState,
+} from './FleXrayPanel';
 import echoModuleCss from './echo-module.css?inline';
 
 type DicomSeriesInfo = EchoSeriesInfo;
@@ -187,6 +192,37 @@ export default function EchoApp({ onBack, initialFiles, title, mode = 'echo' }: 
   const [crosshairY, setCrosshairY] = useState<number | null>(null);
   const [liveReadout, setLiveReadout] = useState<DopplerReadout | null>(null);
   const [readouts, setReadouts] = useState<DopplerReadout[]>([]);
+  const [flexrayState, setFlexrayState] = useState<FleXraySharedState>(() => ({
+    result: null,
+    quality: 'normal',
+    threshold: 0.5,
+    opacity: 0.58,
+    renderMode: 'overlay',
+    showOverlay: true,
+    wiperPercent: 100,
+    showCtrOverlay: true,
+    showCobbOverlay: true,
+    showVertebraLabels: true,
+    probeEnabled: true,
+    hiddenChannels: new Set<number>(),
+    highlightedChannel: null,
+    pixelSpacingMm: null,
+  }));
+
+  const isXrayCapable =
+    isXray ||
+    ['DX', 'CR', 'MG', 'RF', 'RG', 'PX', 'OT', 'SC'].includes(
+      (activeSeries?.modality || '').toUpperCase(),
+    );
+
+  // Clear stale FleXray segmentation when switching series or frame
+  useEffect(() => {
+    setFlexrayState((prev) =>
+      prev.result
+        ? { ...prev, result: null, highlightedChannel: null, pixelSpacingMm: null }
+        : prev,
+    );
+  }, [activeSeries?.seriesInstanceUID, frameIndex]);
 
   // Inject module CSS
   useEffect(() => {
@@ -1289,6 +1325,16 @@ export default function EchoApp({ onBack, initialFiles, title, mode = 'echo' }: 
           {isLoading && <div className="echo-empty" style={{ color: '#fff' }}>Yükleniyor...</div>}
           <div ref={viewportRef} className="echo-viewport" data-tool={activeTool} style={{ display: activeSeries ? 'block' : 'none' }} />
 
+          {activeSeries && isXrayCapable && flexrayState.result && (
+            <FleXrayViewportOverlay
+              state={flexrayState}
+              onChangeWiper={(w) => setFlexrayState((prev) => ({ ...prev, wiperPercent: w }))}
+              getViewport={getViewportForSpectral}
+              viewportContainerRef={viewportRef}
+              overlayTick={overlayTick}
+            />
+          )}
+
           {activeSeries && textAnnos.length > 0 && (() => {
             const engine = renderingEngineRef.current;
             const vp = engine?.getViewport(VIEWPORT_ID) as cornerstone.Types.IStackViewport | undefined;
@@ -1598,6 +1644,17 @@ export default function EchoApp({ onBack, initialFiles, title, mode = 'echo' }: 
 
         <aside className="echo-measure-panel">
           <h2>Araçlar &amp; Ölçümler</h2>
+
+          {isXrayCapable && (
+            <FleXrayPanel
+              state={flexrayState}
+              setState={setFlexrayState}
+              getViewport={getViewportForSpectral}
+              getViewportCanvas={getViewportCanvas}
+              activeSeries={activeSeries}
+              frameIndex={frameIndex}
+            />
+          )}
 
           <section className="echo-measure-section">
             <h3>W/L Ön-Ayar</h3>
