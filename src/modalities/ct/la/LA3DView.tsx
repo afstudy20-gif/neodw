@@ -59,20 +59,21 @@ void main() {
   // Two-sided shading: flip normal on back faces so inside of hollow shell lights correctly.
   vec3 n = normalize(vNormal);
   if (!gl_FrontFacing) n = -n;
-  // Three-point lighting in view space (always camera-relative → no dark side on rotate).
-  // Key: straight at camera. Fill: lower-left, softer. Rim: upper-right counter-light.
-  vec3 Lkey  = normalize(vec3( 0.0,  0.0,  1.0));
-  vec3 Lfill = normalize(vec3(-0.4, -0.3,  0.8));
-  vec3 Lrim  = normalize(vec3( 0.5,  0.7, -0.3));
-  float dKey  = max(dot(n, Lkey),  0.0);
-  float dFill = max(dot(n, Lfill), 0.0) * 0.5;
-  float dRim  = pow(max(dot(n, Lrim), 0.0), 3.0) * 0.4;
-  float ambient = 0.45;
-  float lit = ambient + 0.55 * dKey + 0.35 * dFill + dRim;
-  // Back-face slightly dimmer so viewer can tell interior from exterior.
-  float facing = gl_FrontFacing ? 1.0 : 0.72;
+  vec3 V = vec3(0.0, 0.0, 1.0);
+  // Off-axis directional key + soft fill + rim + wet-tissue Blinn-Phong specular
+  vec3 Lkey  = normalize(uLightDir);
+  vec3 Lfill = normalize(vec3(-0.5, -0.35, 0.78));
+  vec3 Hkey  = normalize(Lkey + V);
+  float dKey  = max((dot(n, Lkey) + 0.14) / 1.14, 0.0);
+  float dFill = max(dot(n, Lfill), 0.0) * 0.28;
+  float spec  = pow(max(dot(n, Hkey), 0.0), 48.0) * 0.42;
+  float rim   = pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.26;
+  float ambient = 0.22;
+  // Back-face dimmer so hollow interior cavity reads distinctly from exterior.
+  float facing = gl_FrontFacing ? 1.0 : 0.68;
   vec3 base = mix(uBaseColor, vColor, uUseVertexColor) * facing;
-  gl_FragColor = vec4(base * lit, uAlpha);
+  vec3 col = base * (ambient + 0.72 * dKey + dFill) + vec3(1.0, 0.98, 0.96) * spec + vec3(0.82, 0.88, 0.96) * rim;
+  gl_FragColor = vec4(col, uAlpha);
 }`;
 
 type Mat4 = Float32Array;

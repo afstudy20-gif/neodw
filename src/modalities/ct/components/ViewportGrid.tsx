@@ -5,7 +5,7 @@ import { centerViewportsOnCrosshairs } from '../core/toolManager';
 
 type ViewportName = 'axial' | 'sagittal' | 'coronal' | '3d';
 
-export type ViewportMode = 'standard' | 'tavi-crosshair' | 'tavi-oblique' | 'volume-3d' | 'hand-mr' | 'stack-2d';
+export type ViewportMode = 'standard' | 'tavi-crosshair' | 'tavi-oblique' | 'volume-3d' | 'lumen-3d' | 'hand-mr' | 'stack-2d';
 
 // Labels per mode
 const LABELS: Record<ViewportMode, Record<ViewportName, string>> = {
@@ -13,6 +13,7 @@ const LABELS: Record<ViewportMode, Record<ViewportName, string>> = {
   'tavi-crosshair': { axial: 'Axial', sagittal: 'Sagittal', coronal: 'Coronal', '3d': '3D Volume' },
   'tavi-oblique': { axial: 'Reference (Longitudinal)', sagittal: 'Sagittal', coronal: 'Working (Cross-section)', '3d': '3D Volume' },
   'volume-3d': { axial: 'Axial', sagittal: 'Sagittal', coronal: 'Coronal', '3d': '3D Volume' },
+  'lumen-3d': { axial: 'Axial', sagittal: 'Sagittal', coronal: 'Coronal', '3d': '3D Volume' },
   'hand-mr': { axial: 'Axial', sagittal: 'Sagittal', coronal: 'Coronal', '3d': '3D Volume' },
   'stack-2d': { axial: '2D Viewer', sagittal: 'Sagittal', coronal: 'Coronal', '3d': '3D Volume' },
 };
@@ -23,6 +24,7 @@ const VISIBLE: Record<ViewportMode, Set<ViewportName>> = {
   'tavi-crosshair': new Set(['axial', 'sagittal', 'coronal']),
   'tavi-oblique': new Set(['axial', 'sagittal', 'coronal']),
   'volume-3d': new Set(['3d']),
+  'lumen-3d': new Set(['axial', 'coronal', 'sagittal']),
   'hand-mr': new Set(['axial', 'sagittal', 'coronal']),
   'stack-2d': new Set(['axial']),
 };
@@ -142,19 +144,21 @@ export function ViewportGrid({ hide3d, mode = 'standard' }: Props) {
 
   const gridClass = mode === 'volume-3d'
     ? 'viewport-grid viewport-grid--3d-only'
-    : mode === 'stack-2d'
-      ? 'viewport-grid viewport-grid--single'
-      : mode === 'tavi-oblique'
-        ? 'viewport-grid viewport-grid--double-oblique'
-        : mode === 'tavi-crosshair'
-          ? 'viewport-grid viewport-grid--mpr-only'
-          : mode === 'hand-mr'
+    : mode === 'lumen-3d'
+      ? 'viewport-grid viewport-grid--lumen-mpr'
+      : mode === 'stack-2d'
+        ? 'viewport-grid viewport-grid--single'
+        : mode === 'tavi-oblique'
+          ? 'viewport-grid viewport-grid--double-oblique'
+          : mode === 'tavi-crosshair'
             ? 'viewport-grid viewport-grid--mpr-only'
-            : hide3d
+            : mode === 'hand-mr'
               ? 'viewport-grid viewport-grid--mpr-only'
-              : expanded
-                ? 'viewport-grid viewport-grid--fullscreen'
-                : 'viewport-grid';
+              : hide3d
+                ? 'viewport-grid viewport-grid--mpr-only'
+                : expanded
+                  ? 'viewport-grid viewport-grid--fullscreen'
+                  : 'viewport-grid';
 
   // Always render all 4 viewports so Cornerstone DOM elements persist across mode switches.
   // Visibility is controlled purely by CSS classes.

@@ -2395,6 +2395,12 @@ button:focus:not(:focus-visible) {
   border: 1px solid rgba(210, 153, 34, 0.15);
 }
 
+/* Structure not measured: not assessed, not assumed normal. */
+.tavi-risk--unknown {
+  background: rgba(139, 148, 158, 0.08);
+  border: 1px dashed rgba(139, 148, 158, 0.35);
+}
+
 /* Fluoroscopy hint */
 .tavi-fluoro-hint {
   font-size: 10px;
@@ -3016,4 +3022,10 @@ body.hide-patient-info .dicom-patient-text {
   right: 12px;
   width: 220px;
   z-index: 10;
+}
+
+/* ── Lumen 3D split MPR column ── */
+.viewport-grid--lumen-mpr {
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr 1fr 1fr;
 }

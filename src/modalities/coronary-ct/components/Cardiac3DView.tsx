@@ -1,8 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as cornerstone from '@cornerstonejs/core';
 import * as cornerstoneTools from '@cornerstonejs/tools';
-import { getToolNames } from '../../../shared/core/cornerstone';
+import { applyLinearInterpolation, getToolNames } from '../../../shared/core/cornerstone';
 import { RenderModeSelector } from '../../ct/components/RenderModeSelector';
+import { Lumen3DView } from '../../ct/lumen3d/Lumen3DView';
 
 interface Props {
   renderingEngineId: string;
@@ -19,6 +20,7 @@ const CARDIAC_3D_TOOL_GROUP_ID = 'cardiac3dToolGroup';
 // so subsequent MPR work is not affected.
 export function Cardiac3DView({ renderingEngineId, volumeId, onClose }: Props) {
   const elRef = useRef<HTMLDivElement | null>(null);
+  const [engineMode, setEngineMode] = useState<'vrt' | 'lumen'>('vrt');
 
   useEffect(() => {
     const engine = cornerstone.getRenderingEngine(renderingEngineId);
@@ -45,6 +47,8 @@ export function Cardiac3DView({ renderingEngineId, volumeId, onClose }: Props) {
         if (viewport) {
           // Cinematic-quality cardiac VRT preset baked into cornerstone/vtk.js.
           viewport.setProperties({ preset: 'CT-Cardiac3' });
+          applyLinearInterpolation(viewport);
+          engine.resize(true, false);
           viewport.render();
         }
 
@@ -87,8 +91,28 @@ export function Cardiac3DView({ renderingEngineId, volumeId, onClose }: Props) {
       }
     })();
 
+    // Keep backing store matched to modal container on open & window resize.
+    let rafId: number | null = null;
+    let lastW = 0;
+    let lastH = 0;
+    const ro = new ResizeObserver(() => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const w = element.clientWidth;
+        const h = element.clientHeight;
+        if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
+        lastW = w;
+        lastH = h;
+        try { engine.resize(true, false); } catch { /* ignore */ }
+      });
+    });
+    ro.observe(element);
+
     return () => {
       mounted = false;
+      ro.disconnect();
+      if (rafId !== null) cancelAnimationFrame(rafId);
       try {
         cornerstoneTools.ToolGroupManager.destroyToolGroup(CARDIAC_3D_TOOL_GROUP_ID);
       } catch { /* ignore */ }
@@ -101,13 +125,40 @@ export function Cardiac3DView({ renderingEngineId, volumeId, onClose }: Props) {
   return (
     <div className="cardiac-3d-overlay">
       <header className="cardiac-3d-header">
-        <h2>Cardiac 3D — Volume Rendering</h2>
+        <h2>Cardiac 3D — {engineMode === 'lumen' ? 'Lumen Surface (Multi-Layer)' : 'Volume Rendering'}</h2>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto', marginRight: 12 }}>
+          <button
+            className={`render-mode-btn ${engineMode === 'vrt' ? 'active' : ''}`}
+            onClick={() => setEngineMode('vrt')}
+            style={{ fontSize: 11, padding: '3px 10px' }}
+          >
+            Volume (VRT)
+          </button>
+          <button
+            className={`render-mode-btn ${engineMode === 'lumen' ? 'active' : ''}`}
+            onClick={() => setEngineMode('lumen')}
+            style={{ fontSize: 11, padding: '3px 10px' }}
+            title="KaloLumen-style real-time Marching Cubes multi-layer surface & hollow lumen mode"
+          >
+            Lumen 3D (Surface)
+          </button>
+        </div>
         <button className="cardiac-3d-close" onClick={onClose} aria-label="Kapat">✕</button>
       </header>
-      <div ref={elRef} className="cardiac-3d-viewport" />
-      <div className="cardiac-3d-controls">
-        <RenderModeSelector renderingEngineId={renderingEngineId} volumeId={volumeId} />
-      </div>
+      <div
+        ref={elRef}
+        className="cardiac-3d-viewport"
+        style={{ display: engineMode === 'vrt' ? undefined : 'none' }}
+      />
+      {engineMode === 'vrt' ? (
+        <div className="cardiac-3d-controls">
+          <RenderModeSelector renderingEngineId={renderingEngineId} volumeId={volumeId} />
+        </div>
+      ) : (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+          <Lumen3DView renderingEngineId={renderingEngineId} volumeId={volumeId} hasMprSync={false} />
+        </div>
+      )}
     </div>
   );
 }

@@ -15,6 +15,42 @@ export interface GradientOpacityRamp {
   maximumOpacity: number;
 }
 
+/**
+ * Edge-enhancing gradient opacity string for Cornerstone `applyPreset`:
+ * `4 <minGrad> <minOp> <maxGrad> <maxOp>`.
+ * Suppresses low-gradient CT speckle haze inside homogeneous blood/air (<8 HU)
+ * while keeping endocardial, vascular, and cortical boundaries crisp (>=65 HU).
+ */
+export const EDGE_ENHANCING_GRADIENT_OPACITY = '4 8 0.08 65 1.0';
+
+export interface SunAngles {
+  elevation: number;
+  azimuth: number;
+}
+
+/** Clamp elevation to [-89, 89] deg and wrap azimuth into [-180, 180] deg. */
+export function clampSunAngles(elevation: number, azimuth: number): SunAngles {
+  const el = Math.max(-89, Math.min(89, Number.isFinite(elevation) ? elevation : 25));
+  let az = Number.isFinite(azimuth) ? azimuth : 32;
+  az = ((((az + 180) % 360) + 360) % 360) - 180;
+  return { elevation: el, azimuth: az };
+}
+
+/**
+ * Unit camera-space light position matching VTK `vtkLight.setDirectionAngle(el, az)`:
+ * camera looks from +Z toward origin (0,0,0) with +X right and +Y up.
+ */
+export function sunAnglesToLightPosition(elevation: number, azimuth: number): [number, number, number] {
+  const { elevation: el, azimuth: az } = clampSunAngles(elevation, azimuth);
+  const elRad = (el * Math.PI) / 180;
+  const azRad = (az * Math.PI) / 180;
+  return [
+    Math.cos(elRad) * Math.sin(azRad),
+    Math.sin(elRad),
+    Math.cos(elRad) * Math.cos(azRad),
+  ];
+}
+
 export interface VolumeAppearance {
   /** Scalar opacity control points as `[value, opacity]`. */
   opacityPoints: [number, number][];
@@ -27,6 +63,13 @@ export interface VolumeAppearance {
   diffuse: number;
   specular: number;
   specularPower: number;
+  volumetricScatteringBlending: number;
+  globalIlluminationReach: number;
+  anisotropy: number;
+  localAmbientOcclusion: boolean;
+  laoKernelSize: number;
+  laoKernelRadius: number;
+  volumeShadowSamplingDistFactor: number | null;
   interpolationType: number | null;
   /** Crop planes, carried over as the same vtkPlane instances. */
   clippingPlanes: unknown[];
@@ -71,6 +114,7 @@ export function captureVolumeAppearance(actor: AnyActor | undefined | null): Vol
 
   const useGradientOpacity = property.getUseGradientOpacity?.(0) ?? false;
 
+  const mapper = actor?.getMapper?.();
   return {
     opacityPoints,
     colorPoints,
@@ -88,8 +132,15 @@ export function captureVolumeAppearance(actor: AnyActor | undefined | null): Vol
     diffuse: property.getDiffuse?.() ?? 0.9,
     specular: property.getSpecular?.() ?? 0.2,
     specularPower: property.getSpecularPower?.() ?? 10,
+    volumetricScatteringBlending: property.getVolumetricScatteringBlending?.() ?? 0,
+    globalIlluminationReach: property.getGlobalIlluminationReach?.() ?? 0,
+    anisotropy: property.getAnisotropy?.() ?? 0,
+    localAmbientOcclusion: property.getLocalAmbientOcclusion?.() ?? false,
+    laoKernelSize: property.getLAOKernelSize?.() ?? 15,
+    laoKernelRadius: property.getLAOKernelRadius?.() ?? 7,
+    volumeShadowSamplingDistFactor: mapper?.getVolumeShadowSamplingDistFactor?.() ?? null,
     interpolationType: property.getInterpolationType?.() ?? null,
-    clippingPlanes: actor?.getMapper?.()?.getClippingPlanes?.() ?? [],
+    clippingPlanes: mapper?.getClippingPlanes?.() ?? [],
   };
 }
 
@@ -126,11 +177,20 @@ export function restoreVolumeAppearance(
   property.setDiffuse?.(appearance.diffuse);
   property.setSpecular?.(appearance.specular);
   property.setSpecularPower?.(appearance.specularPower);
+  property.setVolumetricScatteringBlending?.(appearance.volumetricScatteringBlending);
+  property.setGlobalIlluminationReach?.(appearance.globalIlluminationReach);
+  property.setAnisotropy?.(appearance.anisotropy);
+  property.setLocalAmbientOcclusion?.(appearance.localAmbientOcclusion);
+  property.setLAOKernelSize?.(appearance.laoKernelSize);
+  property.setLAOKernelRadius?.(appearance.laoKernelRadius);
   if (appearance.interpolationType !== null) {
     property.setInterpolationType?.(appearance.interpolationType);
   }
 
   const mapper = actor?.getMapper?.();
+  if (appearance.volumeShadowSamplingDistFactor !== null) {
+    mapper?.setVolumeShadowSamplingDistFactor?.(appearance.volumeShadowSamplingDistFactor);
+  }
   if (mapper?.removeAllClippingPlanes) {
     mapper.removeAllClippingPlanes();
     for (const plane of appearance.clippingPlanes) mapper.addClippingPlane?.(plane);

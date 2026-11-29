@@ -5,14 +5,14 @@
  */
 
 // Edge → (cornerA, cornerB) for 12 edges of the cube
-const EDGE_CONNECTIONS: Array<[number, number]> = [
+export const EDGE_CONNECTIONS: Array<[number, number]> = [
   [0, 1], [1, 2], [2, 3], [3, 0],
   [4, 5], [5, 6], [6, 7], [7, 4],
   [0, 4], [1, 5], [2, 6], [3, 7],
 ];
 
 // Corner offsets (i, j, k)
-const CORNER_OFFSETS: Array<[number, number, number]> = [
+export const CORNER_OFFSETS: Array<[number, number, number]> = [
   [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
   [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
 ];
@@ -20,7 +20,7 @@ const CORNER_OFFSETS: Array<[number, number, number]> = [
 // Standard MC triangle table (Paul Bourke), 256 entries × 16 ints, -1 terminated.
 // Each row: up to 5 triangles of edge indices, terminated by -1.
 // prettier-ignore
-const TRI_TABLE: number[] = [
+export const TRI_TABLE: number[] = [
   -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
   0,8,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
   0,1,9,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,

@@ -204,13 +204,79 @@ export function firstHitT(
 export function collectPolygonRaySamples(
   polygon: Point2[],
   sampleStep = 2,
+  maxRays = Infinity,
 ): Point2[] {
   const { minX, maxX, minY, maxY } = polygonBounds(polygon);
+  let step = Math.max(1, sampleStep);
+  // Big selections (rectangle over most of a 4K canvas) would otherwise fire
+  // hundreds of thousands of rays; coarsen the grid instead so the erase
+  // stays interactive. Interior coverage, not per-pixel fidelity, is the goal.
+  if (Number.isFinite(maxRays)) {
+    const area = (maxX - minX) * (maxY - minY);
+    const estimate = area / (step * step);
+    if (estimate > maxRays) step = Math.max(step, Math.ceil(Math.sqrt(area / maxRays)));
+  }
   const samples: Point2[] = [];
-  for (let cx = Math.floor(minX); cx <= Math.ceil(maxX); cx += sampleStep) {
-    for (let cy = Math.floor(minY); cy <= Math.ceil(maxY); cy += sampleStep) {
+  for (let cx = Math.floor(minX); cx <= Math.ceil(maxX); cx += step) {
+    for (let cy = Math.floor(minY); cy <= Math.ceil(maxY); cy += step) {
       if (pointInPolygon(cx, cy, polygon)) samples.push([cx, cy]);
     }
   }
   return samples;
+}
+
+/**
+ * Ray grid for "erase OUTSIDE the drawn region" (protect a structure): every
+ * sampled canvas point in the viewport EXCEPT those inside the polygon.
+ * The step is chosen adaptively so the ray count stays around `maxRays` —
+ * the whole canvas at step 2 would be 10⁵–10⁶ rays and freeze the tab.
+ */
+export function collectComplementRaySamples(
+  polygon: Point2[],
+  width: number,
+  height: number,
+  maxRays = 60_000,
+): Point2[] {
+  if (width <= 0 || height <= 0) return [];
+  const step = Math.max(2, Math.ceil(Math.sqrt((width * height) / maxRays)));
+  const samples: Point2[] = [];
+  for (let cx = 0; cx <= width; cx += step) {
+    for (let cy = 0; cy <= height; cy += step) {
+      if (!pointInPolygon(cx, cy, polygon)) samples.push([cx, cy]);
+    }
+  }
+  return samples;
+}
+
+/**
+ * End of the FRONT-STRUCTURE erase segment: walk the ray from `startT` and
+ * stop after the first run of non-content at least `gapMm` long (air behind
+ * the frontmost structure). Returns the last content sample's t, so erasing
+ * [startT, returned t] removes what the user actually sees on that ray and
+ * spares structures hiding behind an air gap — a rib over the lung deletes
+ * without touching the heart behind it. Voxels whose stored value equals the
+ * erase value count as air via `sampleHU` returning null for them.
+ */
+export function frontEraseEndT(
+  startT: number,
+  tMax: number,
+  step: number,
+  sampleHU: (t: number) => number | null,
+  gapMm = 3,
+): number {
+  if (step <= 0) return startT;
+  let lastContentT = startT;
+  let gapStartT: number | null = null;
+  for (let t = startT + step; t <= tMax + step * 0.5; t += step) {
+    const hu = sampleHU(t);
+    const isContent = hu !== null;
+    if (isContent) {
+      lastContentT = t;
+      gapStartT = null;
+    } else if (gapStartT === null) {
+      gapStartT = t - step;
+    }
+    if (gapStartT !== null && t - gapStartT >= gapMm) return lastContentT;
+  }
+  return lastContentT;
 }

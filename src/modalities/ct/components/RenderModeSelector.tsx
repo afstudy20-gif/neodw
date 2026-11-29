@@ -6,11 +6,15 @@ import {
   addScaled,
   buildViewRay,
   collectPolygonRaySamples,
+  collectComplementRaySamples,
   firstHitT,
+  frontEraseEndT,
   marchRangeAlongRay,
   shouldEraseVoxel,
   eraseValueForScalarType,
+  SCALPEL_TISSUE_MIN_HU,
 } from './scalpelRayMarch';
+import { createEditRecorder, EditHistory } from '../core/editHistory';
 import {
   buildAttenuationOpacity,
   buildRadiographColor,
@@ -24,7 +28,12 @@ import {
   releaseSmoothedVolumes,
   type SmoothingLevel,
 } from '../core/smoothedVolume';
-import { captureVolumeAppearance, restoreVolumeAppearance } from '../core/volumeAppearance';
+import {
+  EDGE_ENHANCING_GRADIENT_OPACITY,
+  captureVolumeAppearance,
+  clampSunAngles,
+  restoreVolumeAppearance,
+} from '../core/volumeAppearance';
 import { findLargestComponentSeed } from '../core/autoSeed';
 import {
   clipBoxToIndexBounds,
@@ -44,7 +53,8 @@ import {
   type Vec3,
 } from './measure3d';
 
-type ScalpelMode = 'off' | 'draw' | 'erase-rect';
+type ScalpelMode = 'off' | 'draw' | 'rect' | 'protect';
+type ScalpelDepth = 'front' | 'full';
 type RenderMode =
   | 'volume'
   | 'mip'
@@ -77,12 +87,96 @@ const PRESETS: { key: RenderMode; label: string; preset: string; description: st
   { key: 'bone', label: 'Bone', preset: 'CT-Bone', description: 'Bone structures only' },
 ];
 
-// Cinematic-like shading presets (ambient, diffuse, specular, specularPower)
-const SHADING_PRESETS = {
-  standard: { ambient: 0.1, diffuse: 0.9, specular: 0.2, specularPower: 10, label: 'Standard' },
-  cinematic: { ambient: 0.05, diffuse: 0.7, specular: 0.65, specularPower: 64, label: 'Cinematic' },
-  dramatic: { ambient: 0.02, diffuse: 0.6, specular: 0.8, specularPower: 100, label: 'Dramatic' },
-  soft: { ambient: 0.3, diffuse: 0.8, specular: 0.1, specularPower: 5, label: 'Soft' },
+interface ShadingConfig {
+  ambient: number;
+  diffuse: number;
+  specular: number;
+  specularPower: number;
+  lao: boolean;
+  laoKernelSize: number;
+  laoKernelRadius: number;
+  vsb: number;
+  giReach: number;
+  anisotropy: number;
+  label: string;
+  desc: string;
+}
+
+// Volumetric + surface shading presets (VTK.js 34+ LAO & Volumetric Scattering)
+const SHADING_PRESETS: Record<
+  'cinematic' | 'globalIllum' | 'dramatic' | 'standard' | 'soft',
+  ShadingConfig
+> = {
+  cinematic: {
+    ambient: 0.24,
+    diffuse: 0.76,
+    specular: 0.68,
+    specularPower: 64,
+    lao: true,
+    laoKernelSize: 16,
+    laoKernelRadius: 6,
+    vsb: 0,
+    giReach: 0,
+    anisotropy: 0,
+    label: 'Cinematic',
+    desc: 'Wet specular + Local Ambient Occlusion cavity depth',
+  },
+  globalIllum: {
+    ambient: 0.14,
+    diffuse: 0.84,
+    specular: 0.58,
+    specularPower: 56,
+    lao: false,
+    laoKernelSize: 15,
+    laoKernelRadius: 7,
+    vsb: 0.42,
+    giReach: 0.55,
+    anisotropy: 0.25,
+    label: 'Global Illum',
+    desc: 'Volumetric shadow ray scattering + directional highlights',
+  },
+  dramatic: {
+    ambient: 0.18,
+    diffuse: 0.72,
+    specular: 0.82,
+    specularPower: 96,
+    lao: true,
+    laoKernelSize: 20,
+    laoKernelRadius: 8,
+    vsb: 0,
+    giReach: 0,
+    anisotropy: 0,
+    label: 'Dramatic',
+    desc: 'Deep cavity AO + crisp wet-tissue highlights',
+  },
+  standard: {
+    ambient: 0.15,
+    diffuse: 0.85,
+    specular: 0.25,
+    specularPower: 16,
+    lao: false,
+    laoKernelSize: 15,
+    laoKernelRadius: 7,
+    vsb: 0,
+    giReach: 0,
+    anisotropy: 0,
+    label: 'Standard',
+    desc: 'Fast classic Phong shading',
+  },
+  soft: {
+    ambient: 0.32,
+    diffuse: 0.78,
+    specular: 0.12,
+    specularPower: 8,
+    lao: true,
+    laoKernelSize: 12,
+    laoKernelRadius: 5,
+    vsb: 0,
+    giReach: 0,
+    anisotropy: 0,
+    label: 'Soft',
+    desc: 'Matte organic shading with gentle cavity occlusion',
+  },
 };
 
 type ShadingPreset = keyof typeof SHADING_PRESETS;
@@ -198,13 +292,38 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   const presetCounterRef = useRef(0); // Force unique preset names to bypass cache
 
   // Advanced shading sliders
-  // Defaults match the 'cinematic' shading preset for crisper, more
-  // VRT-like output (closer to Horos look) than the flat 'standard' values.
-  const [ambient, setAmbient] = useState(0.05);
-  const [diffuse, setDiffuse] = useState(0.7);
-  const [specular, setSpecular] = useState(0.65);
-  const [specularPower, setSpecularPower] = useState(64);
+  // Defaults match the 'cinematic' shading preset (wet specular + VTK LAO).
+  const [ambient, setAmbient] = useState(SHADING_PRESETS.cinematic.ambient);
+  const [diffuse, setDiffuse] = useState(SHADING_PRESETS.cinematic.diffuse);
+  const [specular, setSpecular] = useState(SHADING_PRESETS.cinematic.specular);
+  const [specularPower, setSpecularPower] = useState(SHADING_PRESETS.cinematic.specularPower);
+  const [laoEnabled, setLaoEnabled] = useState(SHADING_PRESETS.cinematic.lao);
+  const [laoKernelSize, setLaoKernelSize] = useState(SHADING_PRESETS.cinematic.laoKernelSize);
+  const [laoKernelRadius, setLaoKernelRadius] = useState(SHADING_PRESETS.cinematic.laoKernelRadius);
+  const [vsb, setVsb] = useState(SHADING_PRESETS.cinematic.vsb);
+  const [giReach, setGiReach] = useState(SHADING_PRESETS.cinematic.giReach);
+  const [anisotropy, setAnisotropy] = useState(SHADING_PRESETS.cinematic.anisotropy);
   const [sampleQuality, setSampleQuality] = useState(1.0);
+
+  // Directional camera-space key light ("Sun El / Az", KaloLumen-style)
+  const [sunEl, setSunEl] = useState(26);
+  const [sunAz, setSunAz] = useState(34);
+  const [lightDragMode, setLightDragMode] = useState(false);
+  const [isDraggingLight, setIsDraggingLight] = useState(false);
+  const sunAnglesRef = useRef({ elevation: 26, azimuth: 34 });
+
+  const shadingStateRef = useRef<Omit<ShadingConfig, 'label' | 'desc'>>({
+    ambient: SHADING_PRESETS.cinematic.ambient,
+    diffuse: SHADING_PRESETS.cinematic.diffuse,
+    specular: SHADING_PRESETS.cinematic.specular,
+    specularPower: SHADING_PRESETS.cinematic.specularPower,
+    lao: SHADING_PRESETS.cinematic.lao,
+    laoKernelSize: SHADING_PRESETS.cinematic.laoKernelSize,
+    laoKernelRadius: SHADING_PRESETS.cinematic.laoKernelRadius,
+    vsb: SHADING_PRESETS.cinematic.vsb,
+    giReach: SHADING_PRESETS.cinematic.giReach,
+    anisotropy: SHADING_PRESETS.cinematic.anisotropy,
+  });
 
   const getViewport3d = () => {
     const engine = cornerstone.getRenderingEngine(renderingEngineId);
@@ -243,25 +362,169 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     if (viewport) applyLinearInterpolation(viewport);
   }, []);
 
-  // Apply VTK.js shading properties directly on the volume actor
-  const applyShading = useCallback((amb: number, diff: number, spec: number, specPow: number) => {
+  // Apply directional camera-space light angle on VTK renderer's primary light
+  // without adding extra lights (avoids WebGL shader recompilation during drag).
+  const applySunLight = useCallback((elevation: number, azimuth: number, renderNow = true) => {
+    const clamped = clampSunAngles(elevation, azimuth);
+    sunAnglesRef.current = clamped;
     const viewport = getViewport3d();
     if (!viewport) return;
     try {
-      const actor = viewport.getDefaultActor()?.actor;
+      const renderer = (viewport as any).getRenderer?.();
+      if (!renderer) return;
+      let lights = renderer.getLights?.() ?? [];
+      if (lights.length === 0 && renderer.createLight) {
+        renderer.createLight();
+        lights = renderer.getLights?.() ?? [];
+      }
+      const keyLight = lights[0];
+      if (!keyLight) return;
+      keyLight.setLightTypeToCameraLight?.();
+      keyLight.setDirectionAngle?.(clamped.elevation, clamped.azimuth);
+      keyLight.setIntensity?.(1.0);
+      keyLight.setColor?.(1.0, 0.99, 0.97);
+      if (renderNow) viewport.render();
+    } catch (e) {
+      console.warn('[RenderMode] Could not apply directional light:', e);
+    }
+  }, []);
+
+  // Apply VTK.js surface + volumetric shading (LAO & Volumetric Scattering) directly on the volume actor
+  const applyShadingConfig = useCallback((cfg: Omit<ShadingConfig, 'label' | 'desc'>, renderNow = true) => {
+    shadingStateRef.current = { ...cfg };
+    const viewport = getViewport3d();
+    if (!viewport) return;
+    try {
+      const actor = viewport.getDefaultActor()?.actor as any;
       if (!actor) return;
-      const property = (actor as any).getProperty?.();
+      const property = actor.getProperty?.();
+      const mapper = actor.getMapper?.();
       if (!property) return;
-      property.setShade(true);
-      property.setAmbient(amb);
-      property.setDiffuse(diff);
-      property.setSpecular(spec);
-      property.setSpecularPower(specPow);
-      viewport.render();
+
+      property.setShade?.(true);
+      property.setAmbient?.(cfg.ambient);
+      property.setDiffuse?.(cfg.diffuse);
+      property.setSpecular?.(cfg.specular);
+      property.setSpecularPower?.(cfg.specularPower);
+
+      // VTK.js 34+: LAO only activates when volumeScatterBlendCoef === 0 and ambient > 0.
+      const effectiveVsb = Math.max(0, Math.min(1, cfg.vsb));
+      property.setVolumetricScatteringBlending?.(effectiveVsb);
+      if (effectiveVsb > 0) {
+        property.setGlobalIlluminationReach?.(Math.max(0, Math.min(1, cfg.giReach)));
+        property.setAnisotropy?.(Math.max(-0.95, Math.min(0.95, cfg.anisotropy)));
+        property.setLocalAmbientOcclusion?.(false);
+        mapper?.setVolumeShadowSamplingDistFactor?.(3.0);
+      } else {
+        property.setGlobalIlluminationReach?.(0);
+        property.setAnisotropy?.(0);
+        const enableLao = cfg.lao && cfg.ambient > 0;
+        property.setLocalAmbientOcclusion?.(enableLao);
+        if (enableLao) {
+          property.setLAOKernelSize?.(Math.max(1, Math.min(32, Math.round(cfg.laoKernelSize))));
+          property.setLAOKernelRadius?.(Math.max(1, Math.round(cfg.laoKernelRadius)));
+        }
+      }
+
+      // Edge-sharpening gradient opacity suppresses flat CT noise while keeping lumen/wall boundaries crisp.
+      property.setUseGradientOpacity?.(0, true);
+      property.setGradientOpacityMinimumValue?.(0, 8);
+      property.setGradientOpacityMinimumOpacity?.(0, 0.08);
+      property.setGradientOpacityMaximumValue?.(0, 65);
+      property.setGradientOpacityMaximumOpacity?.(0, 1.0);
+      property.modified?.();
+
+      applySunLight(sunAnglesRef.current.elevation, sunAnglesRef.current.azimuth, false);
+      if (renderNow) viewport.render();
     } catch (e) {
       console.warn('[RenderMode] Could not apply shading:', e);
     }
-  }, []);
+  }, [applySunLight]);
+
+  const applyShading = useCallback((amb: number, diff: number, spec: number, specPow: number) => {
+    applyShadingConfig({
+      ...shadingStateRef.current,
+      ambient: amb,
+      diffuse: diff,
+      specular: spec,
+      specularPower: specPow,
+    });
+  }, [applyShadingConfig]);
+
+  // Apply initial Cinematic + LAO + directional sun light once the 3D viewport is mounted.
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      reassert3dQuality();
+      applyShadingConfig(shadingStateRef.current, true);
+    }, 120);
+    return () => window.clearTimeout(t);
+  }, [volumeId, renderingEngineId, reassert3dQuality, applyShadingConfig]);
+
+  // Interactive directional light drag: Alt + drag (always available) or primary drag when lightDragMode is ON.
+  useEffect(() => {
+    const viewport = getViewport3d();
+    const el = viewport?.element;
+    if (!el) return;
+
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let baseEl = 26;
+    let baseAz = 34;
+    let rafId: number | null = null;
+
+    const onDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      const wantsLight = lightDragMode || e.altKey;
+      if (!wantsLight) return;
+      if (!el.contains(e.target as Node)) return;
+      // Ignore clicks on overlay buttons/sliders
+      if ((e.target as HTMLElement)?.closest?.('.vol3d-overlay-controls, .cardiac-3d-controls')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      baseEl = sunAnglesRef.current.elevation;
+      baseAz = sunAnglesRef.current.azimuth;
+      setIsDraggingLight(true);
+    };
+
+    const onMove = (e: MouseEvent) => {
+      if (!dragging) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      const next = clampSunAngles(baseEl - dy * 0.45, baseAz + dx * 0.55);
+      sunAnglesRef.current = next;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          const cur = sunAnglesRef.current;
+          setSunEl(Math.round(cur.elevation));
+          setSunAz(Math.round(cur.azimuth));
+          applySunLight(cur.elevation, cur.azimuth, true);
+        });
+      }
+    };
+
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      setIsDraggingLight(false);
+    };
+
+    document.addEventListener('mousedown', onDown, true);
+    document.addEventListener('mousemove', onMove, true);
+    document.addEventListener('mouseup', onUp, true);
+    return () => {
+      document.removeEventListener('mousedown', onDown, true);
+      document.removeEventListener('mousemove', onMove, true);
+      document.removeEventListener('mouseup', onUp, true);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [lightDragMode, applySunLight, renderingEngineId, volumeId]);
 
   const setRenderMode = (newMode: RenderMode) => {
     const viewport = getViewport3d();
@@ -273,13 +536,17 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     }
 
     reassert3dQuality();
+    if (newMode !== 'mip') {
+      applyShadingConfig(shadingStateRef.current, false);
+    }
     viewport.render();
     setMode(newMode);
 
-    // Re-apply current shading after preset change
+    // Re-apply tissue visibility ONLY if HU crop is not active
     setTimeout(() => {
-      applyShading(ambient, diffuse, specular, specularPower);
-      // Re-apply tissue visibility ONLY if HU crop is not active
+      if (newMode !== 'mip') {
+        applyShadingConfig(shadingStateRef.current, true);
+      }
       if (!huCropEnabled) {
         const hasHidden = Object.values(tissueVisibility).some(v => !v) ||
                           !tissueVisibility['air'] || !tissueVisibility['fat'];
@@ -297,22 +564,49 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     setDiffuse(s.diffuse);
     setSpecular(s.specular);
     setSpecularPower(s.specularPower);
-    applyShading(s.ambient, s.diffuse, s.specular, s.specularPower);
+    setLaoEnabled(s.lao);
+    setLaoKernelSize(s.laoKernelSize);
+    setLaoKernelRadius(s.laoKernelRadius);
+    setVsb(s.vsb);
+    setGiReach(s.giReach);
+    setAnisotropy(s.anisotropy);
+    applyShadingConfig({
+      ambient: s.ambient,
+      diffuse: s.diffuse,
+      specular: s.specular,
+      specularPower: s.specularPower,
+      lao: s.lao,
+      laoKernelSize: s.laoKernelSize,
+      laoKernelRadius: s.laoKernelRadius,
+      vsb: s.vsb,
+      giReach: s.giReach,
+      anisotropy: s.anisotropy,
+    });
   };
 
-  const handleShadingSlider = (param: 'ambient' | 'diffuse' | 'specular' | 'specularPower', value: number) => {
-    const newAmb = param === 'ambient' ? value : ambient;
-    const newDiff = param === 'diffuse' ? value : diffuse;
-    const newSpec = param === 'specular' ? value : specular;
-    const newSpecPow = param === 'specularPower' ? value : specularPower;
-
+  const handleShadingSlider = (
+    param: 'ambient' | 'diffuse' | 'specular' | 'specularPower' | 'vsb' | 'giReach' | 'laoKernelSize',
+    value: number,
+  ) => {
+    const next = {
+      ...shadingStateRef.current,
+      [param]: value,
+    };
     if (param === 'ambient') setAmbient(value);
     if (param === 'diffuse') setDiffuse(value);
     if (param === 'specular') setSpecular(value);
     if (param === 'specularPower') setSpecularPower(value);
+    if (param === 'vsb') {
+      setVsb(value);
+      if (value > 0 && next.giReach === 0) {
+        next.giReach = 0.5;
+        setGiReach(0.5);
+      }
+    }
+    if (param === 'giReach') setGiReach(value);
+    if (param === 'laoKernelSize') setLaoKernelSize(value);
 
-    setShadingPreset('standard'); // Mark as custom
-    applyShading(newAmb, newDiff, newSpec, newSpecPow);
+    applyShadingConfig(next);
   };
 
   // Swap the volume the 3D viewport renders. setVolumes() rebuilds the actor
@@ -465,24 +759,30 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
       const count = allPoints.length * 2;
       const opStr = count + ' ' + allPoints.map(([h, o]) => `${h} ${o.toFixed(4)}`).join(' ');
+      const curShading = shadingStateRef.current;
       viewport.setProperties({
         preset: {
           name: `tissue-${Date.now()}`,
           scalarOpacity: opStr,
           colorTransfer: '20 -3024 0 0 0 67.0106 0.54902 0.25098 0.14902 251.105 0.882353 0.603922 0.290196 439.291 1 0.937033 0.954531 3071 0.827451 0.658824 1',
-          gradientOpacity: '4 0 1 255 1',
-          specularPower: '10', specular: '0.2', shade: '1',
-          ambient: '0.1', diffuse: '0.9', interpolation: '1',
+          gradientOpacity: EDGE_ENHANCING_GRADIENT_OPACITY,
+          specularPower: String(curShading.specularPower),
+          specular: String(curShading.specular),
+          shade: '1',
+          ambient: String(curShading.ambient),
+          diffuse: String(curShading.diffuse),
+          interpolation: '1',
         } as any,
       });
       reassert3dQuality();
+      applyShadingConfig(curShading, true);
 
       const visibleList = Object.keys(visibility).filter(k => visibility[k]);
       console.log('[TissueVis] Opacity updated, visible:', visibleList.join(', '));
     } catch (e) {
       console.warn('[TissueVis] Error:', e);
     }
-  }, []);
+  }, [reassert3dQuality, applyShadingConfig]);
 
   const toggleTissue = (key: string) => {
     const newVis = { ...tissueVisibility, [key]: !tissueVisibility[key] };
@@ -503,7 +803,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     // transfer function cannot take the ribs out — Isolate ▸ Auto (connectivity)
     // or the crop box is what actually removes them.
     { label: 'Heart', desc: 'Contrast window only (60–500 HU) — ribs still show through; use Isolate ▸ Auto to remove them', vis: { air: false, fat: false, soft: false, blood: true, bone: false } },
-    { label: 'No Bone', desc: 'Hide cortical bone (>500 HU), show soft tissue + contrast', vis: { air: false, fat: false, soft: true, blood: true, bone: false } },
+    { label: 'No Bone', desc: 'HU visibility filter — hides cortical bone (>500 HU) only. This is a display setting, not a bone-removal edit; use Crop/Scalpel to actually remove bone.', vis: { air: false, fat: false, soft: true, blood: true, bone: false } },
     { label: 'Lung', desc: 'Show lung parenchyma + airways', vis: { air: true, fat: false, soft: false, blood: false, bone: false } },
   ];
 
@@ -536,7 +836,6 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   const [measurements, setMeasurements] = useState<Measurement[]>([]);
   const measurePendingRef = useRef<Vec3[]>([]);
   const measureCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [scalpelHasBackup, setScalpelHasBackup] = useState(false);
 
   // Clipping Box — 6 planes to crop the volume to a bounding box (hide chest
   // wall / spine / ribs and focus on the heart + coronaries, KaloLumen-style)
@@ -556,8 +855,43 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
   const scalpelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scalpelPointsRef = useRef<[number, number][]>([]);
+  const scalpelStartRef = useRef<[number, number] | null>(null);
   const volumeBackupRef = useRef<{ data: ScalpelBackupArray | null; saved: boolean }>({ data: null, saved: false });
   const isDrawingRef = useRef(false);
+  // One undo step per editing operation. The baseline snapshot in
+  // volumeBackupRef backs "reset all"; the sparse diffs here back single steps.
+  const editHistoryRef = useRef(new EditHistory());
+  const [editDepth, setEditDepth] = useState(0);
+  const [hasBaseline, setHasBaseline] = useState(false);
+  // Depth scope of the erase: 'front' stops at the air gap behind the frontmost
+  // structure on each ray (a rib over the lung is removed, the heart behind it
+  // is spared); 'full' walks the whole ray — the old, more destructive default.
+  const [scalpelDepth, setScalpelDepth] = useState<ScalpelDepth>('front');
+  const [heartPrepStatus, setHeartPrepStatus] = useState<string | null>(null);
+
+  // New series → the whole editing session is void: drop the undo stack, the
+  // baseline snapshot and any in-flight tool state so nothing can leak from
+  // one volume into the next.
+  useEffect(() => {
+    editHistoryRef.current.clear();
+    setEditDepth(0);
+    volumeBackupRef.current = { data: null, saved: false };
+    setHasBaseline(false);
+    setScalpelMode('off');
+    setRegionGrowStatus('');
+    setHeartPrepStatus(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [volumeId]);
+
+  const getOriginalVolume = useCallback(
+    // The persistent edit target is ALWAYS the study's original volume: the
+    // Gaussian-smoothed display copies are transient caches rebuilt from the
+    // per-slice image data, so edits landing on them would silently vanish at
+    // the next smoothing change. Smoothed copies only mirror the diff for the
+    // live render (see the mirrorWrite pass in applyScalpel below).
+    () => cornerstone.cache.getVolume(volumeId) as any,
+    [volumeId],
+  );
 
   const getSliceScalarData = useCallback((volume: any, kk: number) => {
     const imageId = volume?.imageIds?.[kk];
@@ -629,12 +963,14 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   // Save volume data backup for undo.
   // Cornerstone3D streaming volumes store each slice in a separate image cache entry.
   // For blazing fast copy and low memory usage, we clone the live VTK scalar typed array if available.
+  // The snapshot is taken from the ORIGINAL volume and backs "reset all edits";
+  // single-step undo uses the sparse diffs in editHistoryRef instead.
   const saveVolumeBackup = useCallback(() => {
     if (volumeBackupRef.current.saved) {
-      setScalpelHasBackup(true);
+      setHasBaseline(true);
       return;
     }
-    const volume = getActiveVolume();
+    const volume = getOriginalVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
     const dims = volume.imageData.getDimensions();
     const [nx, ny, nz] = dims;
@@ -667,27 +1003,116 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     }
     
     volumeBackupRef.current = { data: backup, saved: true };
-    setScalpelHasBackup(true);
-    console.log('[Scalpel] Backup saved, voxels:', total);
-  }, [volumeId]);
+    setHasBaseline(true);
+    console.log('[Scalpel] Baseline snapshot saved, voxels:', total);
+  }, [volumeId, getOriginalVolume]);
 
-  // Undo scalpel: restore all voxels via setAtIJK and direct VTK array writing (dual-write)
-  const undoScalpel = useCallback(() => {
-    const backup = volumeBackupRef.current;
-    if (!backup.saved || !backup.data) {
-      setScalpelHasBackup(false);
-      return;
+  // Resolve a flat voxel index into (i, j, k) and write `value` into every
+  // live representation of `targetVolume` (voxelManager, complete scalar array,
+  // VTK scalars, per-slice image cache). Returns the slice index so callers
+  // can batch texture invalidation.
+  const makeVoxelWriter = useCallback((targetVolume: any) => {
+    const dims: [number, number, number] = targetVolume.imageData.getDimensions();
+    const tvm = targetVolume.voxelManager;
+    let complete: ScalpelBackupArray | null = null;
+    try { complete = tvm.getCompleteScalarDataArray?.() ?? null; } catch { /* ignore */ }
+    let vtkData: ScalpelBackupArray | null = null;
+    try { vtkData = targetVolume.imageData.getPointData?.()?.getScalars?.()?.getData?.() ?? null; } catch { /* ignore */ }
+    const sliceCache: { [kk: number]: ScalpelBackupArray | null | undefined } = {};
+    const sliceStride = dims[0] * dims[1];
+
+    return (ii: number, jj: number, kk: number, value: number): number => {
+      const flat = kk * sliceStride + jj * dims[0] + ii;
+      tvm.setAtIJK(ii, jj, kk, value);
+      if (complete) complete[flat] = value;
+      if (vtkData && vtkData !== complete) vtkData[flat] = value;
+      if (sliceCache[kk] === undefined) sliceCache[kk] = getSliceScalarData(targetVolume, kk);
+      const sliceData = sliceCache[kk];
+      if (sliceData) sliceData[jj * dims[0] + ii] = value;
+      return kk;
+    };
+  }, [getSliceScalarData]);
+
+  // Flag a volume's GPU texture frames + MTimes as dirty WITHOUT rendering —
+  // used to batch several volumes (original + smoothed mirror) into one render
+  // pass. The actual upload happens in the next render, driven by these bumps.
+  const flagVolumeTexture = useCallback((volume: any, modifiedSlices?: Set<number>) => {
+    const texture = volume?.vtkOpenGLTexture;
+    if (texture?.setUpdatedFrame && modifiedSlices?.size) {
+      for (const kk of modifiedSlices) {
+        try { texture.setUpdatedFrame(kk); } catch { /* ignore */ }
+      }
+    } else if (volume?.invalidateVolume) {
+      try { volume.invalidateVolume(false); } catch { /* ignore */ }
+    } else if (volume?.invalidate) {
+      try { volume.invalidate(); } catch { /* ignore */ }
     }
-    const volume = getActiveVolume();
+    try { volume?.modified?.(); } catch { /* ignore */ }
+    try { volume?.imageData?.modified?.(); } catch { /* ignore */ }
+    try { volume?.imageData?.getPointData?.()?.getScalars?.()?.modified?.(); } catch { /* ignore */ }
+  }, []);
+
+  // Undo exactly one recorded operation: restore the previous stored value of
+  // each touched voxel in the original volume, mirror the revert into the
+  // bound display copy, and refresh the render.
+  const undoLastEdit = useCallback(() => {
+    const edit = editHistoryRef.current.pop();
+    setEditDepth(editHistoryRef.current.depth);
+    if (!edit) return;
+
+    const volume = getOriginalVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
-    const vm = volume.voxelManager;
-    
-    const dims = volume.imageData.getDimensions();
+    const viewport = getViewport3d();
+    if (!viewport) return;
+
+    const dims: [number, number, number] = volume.imageData.getDimensions();
+    const sliceStride = dims[0] * dims[1];
+    const writeVoxel = makeVoxelWriter(volume);
+    const modifiedSlices = new Set<number>();
+    const mirrorVolume = cornerstone.cache.getVolume(activeVolumeIdRef.current) as any;
+    const mirrorWrite = mirrorVolume && mirrorVolume !== volume ? makeVoxelWriter(mirrorVolume) : null;
+    const mirrorSlices = new Set<number>();
+
+    for (let n = 0; n < edit.indices.length; n += 1) {
+      const flat = edit.indices[n];
+      const kk = Math.floor(flat / sliceStride);
+      const rem = flat - kk * sliceStride;
+      const jj = Math.floor(rem / dims[0]);
+      const ii = rem - jj * dims[0];
+      const prev = edit.previous[n];
+      writeVoxel(ii, jj, kk, prev);
+      modifiedSlices.add(kk);
+      if (mirrorWrite) {
+        mirrorWrite(ii, jj, kk, prev);
+        mirrorSlices.add(kk);
+      }
+    }
+
+    // Keep the on-screen (possibly smoothed) copy in sync with the revert.
+    if (mirrorVolume && mirrorSlices.size > 0) {
+      flagVolumeTexture(mirrorVolume, mirrorSlices);
+    }
+
+    flagVolumeTexture(volume, modifiedSlices);
+    markVolumeFramesModified(volume, viewport, modifiedSlices);
+    console.log(`[Scalpel] Undo: restored ${edit.indices.length} voxels across ${modifiedSlices.size} slices`);
+  }, [volumeId, getOriginalVolume, makeVoxelWriter, markVolumeFramesModified, flagVolumeTexture]);
+
+  // Reset every edit in one action: restore the full baseline snapshot.
+  const resetAllEdits = useCallback(() => {
+    const backup = volumeBackupRef.current;
+    if (!backup.saved || !backup.data) return;
+    const volume = getOriginalVolume();
+    if (!volume?.voxelManager || !volume?.imageData) return;
+    const viewport = getViewport3d();
+    if (!viewport) return;
+
+    const dims: [number, number, number] = volume.imageData.getDimensions();
     const [nx, ny, nz] = dims;
     const sliceSize = nx * ny;
 
-    if (typeof vm.setCompleteScalarDataArray === 'function') {
-      vm.setCompleteScalarDataArray(backup.data);
+    if (typeof volume.voxelManager.setCompleteScalarDataArray === 'function') {
+      volume.voxelManager.setCompleteScalarDataArray(backup.data);
     } else {
       for (let k = 0; k < nz; k++) {
         const offset = k * sliceSize;
@@ -697,13 +1122,13 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
         } else {
           for (let j = 0; j < ny; j++) {
             for (let i = 0; i < nx; i++) {
-              vm.setAtIJK(i, j, k, backup.data[offset + j * nx + i]);
+              volume.voxelManager.setAtIJK(i, j, k, backup.data[offset + j * nx + i]);
             }
           }
         }
       }
     }
-    
+
     const vtkScalars = volume.imageData.getPointData?.()?.getScalars?.();
     const vtkScalarData = vtkScalars?.getData?.();
     if (vtkScalarData) {
@@ -717,30 +1142,42 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     if (scalarData && scalarData !== vtkScalarData) {
       scalarData.set(backup.data);
     }
-    
-    const viewport = getViewport3d();
-    if (viewport) {
-      const allSlices = new Set<number>();
-      for (let k = 0; k < nz; k++) allSlices.add(k);
-      markVolumeFramesModified(volume, viewport, allSlices);
+
+    // The mirrored (smoothed) display copy is now entirely stale — it was
+    // built from pre-edit voxels. Drop it so the next smoothing selection
+    // rebuilds from the restored baseline instead of reusing a wrong cache.
+    const mirrorVolume = cornerstone.cache.getVolume(activeVolumeIdRef.current) as any;
+    if (mirrorVolume && mirrorVolume !== volume) {
+      releaseSmoothedVolumes(volumeId);
+      void applySmoothing(smoothing);
     }
 
-    volumeBackupRef.current = { data: null, saved: false };
-    setScalpelHasBackup(false);
-    console.log('[Scalpel] Volume restored from backup');
-  }, [volumeId, getSliceScalarData, markVolumeFramesModified]);
+    const allSlices = new Set<number>();
+    for (let k = 0; k < nz; k++) allSlices.add(k);
+    markVolumeFramesModified(volume, viewport, allSlices);
 
-  // Apply scalpel: erase voxels under the drawn region via ray-march.
-  // Architecture: Cornerstone3D streaming volumes store per-slice data in image cache.
-  // voxelManager.setAtIJK() is the correct way to write — it updates the right per-image
-  // cache entry. Afterwards we must notify VTK to rebuild its GPU texture.
-  const applyScalpel = useCallback((canvasPoints: [number, number][]) => {
+    editHistoryRef.current.clear();
+    setEditDepth(0);
+    volumeBackupRef.current = { data: null, saved: false };
+    setHasBaseline(false);
+    console.log('[Scalpel] All edits reset to baseline');
+  }, [volumeId, getOriginalVolume, getSliceScalarData, markVolumeFramesModified, smoothing, applySmoothing]);
+
+  // Apply scalpel: erase voxels under the drawn/selected region via ray-march.
+  // Architecture: edits persist on the ORIGINAL volume — voxelManager.setAtIJK()
+  // updates the right per-image cache entry, which is what MPR and any rebuilt
+  // display copy read. When a smoothed copy is currently bound to the viewport
+  // the same diff is mirrored into it so the change shows immediately. Every
+  // operation records a sparse diff for single-step undo.
+  const applyScalpel = useCallback((canvasPoints: [number, number][], options: { outside?: boolean } = {}) => {
     if (canvasPoints.length < 3) return;
 
     const viewport = getViewport3d();
     if (!viewport) return;
-    const volume = getActiveVolume();
+    const volume = getOriginalVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
+    const activeVolume = cornerstone.cache.getVolume(activeVolumeIdRef.current) as any;
+    const mirrorVolume = activeVolume && activeVolume !== volume ? activeVolume : null;
 
     saveVolumeBackup();
 
@@ -754,6 +1191,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     const bounds = imageData.getBounds(); // [xmin, xmax, ymin, ymax, zmin, zmax]
 
     const ERASE_VALUE = getTransparentVoxelValue(volume);
+    const MIRROR_ERASE_VALUE = mirrorVolume ? getTransparentVoxelValue(mirrorVolume) : ERASE_VALUE;
 
     const vtkScalars = imageData.getPointData?.()?.getScalars?.();
     const vtkScalarData = vtkScalars?.getData?.();
@@ -768,14 +1206,18 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       } catch { /* ignore */ }
     }
 
-    const sliceDataCache: { [kk: number]: ScalpelBackupArray | null | undefined } = {};
-    const getSliceData = (kk: number) => {
-      if (sliceDataCache[kk] !== undefined) return sliceDataCache[kk];
-      sliceDataCache[kk] = getSliceScalarData(volume, kk);
-      return sliceDataCache[kk];
-    };
+    const sliceStride = dims[0] * dims[1];
+    const writeVoxel = makeVoxelWriter(volume);
+    const mirrorWrite = mirrorVolume ? makeVoxelWriter(mirrorVolume) : null;
 
-    const canCommitCompleteArray = !!scalarData && typeof vm.setCompleteScalarDataArray === 'function';
+    const recorder = createEditRecorder();
+
+    // Ray budget: a "protect"-mode pass samples the whole canvas, a big
+    // rectangle most of it — cap the grid so the pass stays interactive.
+    const MAX_SCALPEL_RAYS = 60_000;
+    const samples = options.outside
+      ? collectComplementRaySamples(canvasPoints, viewport.element?.clientWidth ?? 0, viewport.element?.clientHeight ?? 0, MAX_SCALPEL_RAYS)
+      : collectPolygonRaySamples(canvasPoints, 2, MAX_SCALPEL_RAYS);
 
     const rayStep = Math.min(spacing[0], spacing[1], spacing[2]) * 0.5;
     let erased = 0;
@@ -783,28 +1225,26 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     const erasedSet = new Set<number>();
     let rays = 0;
     let rayHits = 0;
+    let frontProtectedRays = 0;
     let mapFailures = 0;
 
     const writeErasedVoxel = (ii: number, jj: number, kk: number) => {
-      const voxelKey = kk * dims[0] * dims[1] + jj * dims[0] + ii;
+      const voxelKey = kk * sliceStride + jj * dims[0] + ii;
       if (erasedSet.has(voxelKey)) return;
 
       const hu = vm.getAtIJK(ii, jj, kk);
       if (!shouldEraseVoxel(hu, ERASE_VALUE)) return;
 
-      vm.setAtIJK(ii, jj, kk, ERASE_VALUE);
-      if (vtkScalarData) vtkScalarData[voxelKey] = ERASE_VALUE;
-      if (scalarData) scalarData[voxelKey] = ERASE_VALUE;
-
-      const sliceData = getSliceData(kk);
-      if (sliceData) sliceData[jj * dims[0] + ii] = ERASE_VALUE;
+      recorder.record(voxelKey, hu);
+      writeVoxel(ii, jj, kk, ERASE_VALUE);
+      if (mirrorWrite) mirrorWrite(ii, jj, kk, MIRROR_ERASE_VALUE);
 
       erasedSet.add(voxelKey);
       modifiedSlices.add(kk);
       erased++;
     };
 
-    for (const [cx, cy] of collectPolygonRaySamples(canvasPoints, 2)) {
+    for (const [cx, cy] of samples) {
       rays++;
 
       const worldTarget = viewport.canvasToWorld?.([cx, cy]);
@@ -820,7 +1260,32 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       if (!march) continue;
       rayHits++;
 
-      for (let d = march.tMin; d <= march.tMax; d += rayStep) {
+      // HU sample along the ray for depth scoping. Air (below the tissue
+      // floor), already-erased voxels and out-of-volume samples all read as
+      // null so 'front' depth treats them as gaps — lung air behind a rib
+      // must terminate the segment instead of extending it.
+      const sampleHuAt = (t: number): number | null => {
+        const ijk = imageData.worldToIndex(addScaled(viewRay.origin, viewRay.dir, t));
+        const ii = Math.round(ijk[0]);
+        const jj = Math.round(ijk[1]);
+        const kk = Math.round(ijk[2]);
+        if (ii < 0 || ii >= dims[0] || jj < 0 || jj >= dims[1] || kk < 0 || kk >= dims[2]) return null;
+        const hu = vm.getAtIJK(ii, jj, kk);
+        if (hu === null || hu === undefined || hu === ERASE_VALUE || hu <= SCALPEL_TISSUE_MIN_HU) return null;
+        return hu;
+      };
+
+      let dStart = march.tMin;
+      let dEnd = march.tMax;
+      if (scalpelDepth === 'front') {
+        const tHit = firstHitT(march, rayStep, sampleHuAt, SCALPEL_TISSUE_MIN_HU + 1, 1e9);
+        if (tHit === null) continue; // nothing visible on this ray
+        dStart = tHit;
+        dEnd = frontEraseEndT(tHit, march.tMax, rayStep, sampleHuAt);
+        frontProtectedRays += 1;
+      }
+
+      for (let d = dStart; d <= dEnd; d += rayStep) {
         const worldPos = addScaled(viewRay.origin, viewRay.dir, d);
         const ijk = imageData.worldToIndex(worldPos);
         const ii = Math.round(ijk[0]);
@@ -840,8 +1305,8 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     let scalarTypeName: string | undefined;
     if (erasedSet.size > 0) {
       const anyKey = erasedSet.values().next().value as number;
-      const kk = Math.floor(anyKey / (dims[0] * dims[1]));
-      const within = anyKey - kk * dims[0] * dims[1];
+      const kk = Math.floor(anyKey / sliceStride);
+      const within = anyKey - kk * sliceStride;
       try {
         const img = cornerstone.cache.getImage(volume.imageIds[kk]) as any;
         const liveArr = img?.voxelManager?.getScalarData?.();
@@ -856,6 +1321,8 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       rays,
       rayHits,
       mapFailures,
+      depth: scalpelDepth,
+      outside: !!options.outside,
       eraseValue: ERASE_VALUE,
       scalarTypeName,
       readbackOk,
@@ -865,12 +1332,13 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
     console.log(
       `[Scalpel] Ray-march complete: erased=${erased}, slices=${modifiedSlices.size}, ` +
-      `rays=${rays}, hits=${rayHits}, mapFailures=${mapFailures}, eraseValue=${ERASE_VALUE}, ` +
+      `rays=${rays}, hits=${rayHits}, mapFailures=${mapFailures}, depth=${scalpelDepth}, ` +
+      `outside=${!!options.outside}, eraseValue=${ERASE_VALUE}, ` +
       `scalarType=${scalarTypeName}, readbackOk=${readbackOk}`
     );
 
     if (erased > 0) {
-      if (canCommitCompleteArray) {
+      if (!!scalarData && typeof vm.setCompleteScalarDataArray === 'function') {
         try {
           vm.setCompleteScalarDataArray(scalarData);
         } catch (e) {
@@ -882,13 +1350,38 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
           vtkScalarData.set(scalarData);
         } catch { /* ignore */ }
       }
+
+      // Flag the mirrored (smoothed) copy first, then flag + render the
+      // original — one render pass uploads both volumes' dirty frames. The
+      // mirror needs the same voxels rewritten (it shares the volume layout).
+      if (mirrorVolume && mirrorWrite) {
+        const mirrorSlices = new Set<number>();
+        for (const flat of erasedSet) {
+          const kk = Math.floor(flat / sliceStride);
+          const rem = flat - kk * sliceStride;
+          const jj = Math.floor(rem / dims[0]);
+          const ii = rem - jj * dims[0];
+          mirrorWrite(ii, jj, kk, MIRROR_ERASE_VALUE);
+          mirrorSlices.add(kk);
+        }
+        flagVolumeTexture(mirrorVolume, mirrorSlices);
+      }
       markVolumeFramesModified(volume, viewport, modifiedSlices);
 
-      console.log(`[Scalpel] ✓ Rendered: erased ${erased} voxels across ${modifiedSlices.size} slices`);
+      // Record the operation for single-step undo. Very large operations
+      // (e.g. a full "isolate" erase) stay unrecorded — reset-all still works.
+      const recorded = editHistoryRef.current.push(recorder.finish());
+      setEditDepth(editHistoryRef.current.depth);
+      if (!recorded) {
+        console.warn('[Scalpel] Operation too large for step undo — use "Reset all" to revert it');
+      }
+
+      console.log(`[Scalpel] ✓ Rendered: erased ${erased} voxels across ${modifiedSlices.size} slices` +
+        (scalpelDepth === 'front' ? ` (depth-limited rays: ${frontProtectedRays})` : ''));
     } else {
       console.warn('[Scalpel] No voxels erased — check that canvasToWorld and ray march are hitting the volume bounds');
     }
-  }, [volumeId, saveVolumeBackup, getSliceScalarData, getTransparentVoxelValue, markVolumeFramesModified]);
+  }, [volumeId, saveVolumeBackup, getOriginalVolume, getTransparentVoxelValue, makeVoxelWriter, markVolumeFramesModified, flagVolumeTexture, scalpelDepth]);
 
   // Setup/teardown scalpel canvas overlay on 3D viewport
   useEffect(() => {
@@ -1024,17 +1517,38 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     const ctx = canvas.getContext('2d')!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    const mode = scalpelMode; // 'draw' | 'rect' | 'protect'
+    const strokeColor = mode === 'protect' ? '#3ecf8e' : '#ff3c3c';
+    const strokeFill = mode === 'protect' ? 'rgba(62, 207, 142, 0.25)' : 'rgba(255, 60, 60, 0.25)';
+
     const drawPath = () => {
       ctx.clearRect(0, 0, el.clientWidth, el.clientHeight);
+      if (mode === 'rect') {
+        const start = scalpelStartRef.current;
+        const pts = scalpelPointsRef.current;
+        if (!start || pts.length === 0) return;
+        const [x0, y0] = start;
+        const [x1, y1] = pts[pts.length - 1];
+        ctx.beginPath();
+        ctx.rect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+        ctx.fillStyle = strokeFill;
+        ctx.fill();
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        return;
+      }
       const pts = scalpelPointsRef.current;
       if (pts.length < 2) return;
       ctx.beginPath();
       ctx.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
       ctx.closePath();
-      ctx.fillStyle = 'rgba(255, 60, 60, 0.25)';
+      ctx.fillStyle = strokeFill;
       ctx.fill();
-      ctx.strokeStyle = '#ff3c3c';
+      ctx.strokeStyle = strokeColor;
       ctx.lineWidth = 2;
       ctx.setLineDash([4, 3]);
       ctx.stroke();
@@ -1059,7 +1573,9 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       e.preventDefault();
       e.stopPropagation();
       isDrawingRef.current = true;
-      scalpelPointsRef.current = [toLocal(e)];
+      const pt = toLocal(e);
+      scalpelStartRef.current = pt;
+      scalpelPointsRef.current = [pt];
     };
 
     const onMove = (e: MouseEvent) => {
@@ -1073,27 +1589,45 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       if (!isDrawingRef.current) return;
       e.preventDefault();
       isDrawingRef.current = false;
+      const start = scalpelStartRef.current;
+      scalpelStartRef.current = null;
       const pts = [...scalpelPointsRef.current];
       scalpelPointsRef.current = [];
 
-      if (pts.length >= 3) {
+      // Rect mode: the drawn shape is the axis-aligned rectangle between the
+      // down and up points. Freehand modes use the stroke itself.
+      let polygon = pts;
+      if (mode === 'rect' && start && pts.length > 0) {
+        const [x1, y1] = pts[pts.length - 1];
+        const lx = Math.min(start[0], x1);
+        const rx = Math.max(start[0], x1);
+        const ty = Math.min(start[1], y1);
+        const by = Math.max(start[1], y1);
+        if (rx - lx < 3 || by - ty < 3) {
+          ctx.clearRect(0, 0, el.clientWidth, el.clientHeight);
+          return;
+        }
+        polygon = [[lx, ty], [rx, ty], [rx, by], [lx, by]];
+      }
+
+      if (polygon.length >= 3) {
         // Show "Processing..." feedback
         ctx.clearRect(0, 0, el.clientWidth, el.clientHeight);
-        ctx.fillStyle = 'rgba(255, 60, 60, 0.15)';
         ctx.beginPath();
-        ctx.moveTo(pts[0][0], pts[0][1]);
-        for (let p = 1; p < pts.length; p++) ctx.lineTo(pts[p][0], pts[p][1]);
+        ctx.moveTo(polygon[0][0], polygon[0][1]);
+        for (let p = 1; p < polygon.length; p++) ctx.lineTo(polygon[p][0], polygon[p][1]);
         ctx.closePath();
+        ctx.fillStyle = strokeFill;
         ctx.fill();
         ctx.font = 'bold 14px -apple-system, sans-serif';
-        ctx.fillStyle = '#ff3c3c';
+        ctx.fillStyle = strokeColor;
         ctx.textAlign = 'center';
-        const centX = pts.reduce((s, p) => s + p[0], 0) / pts.length;
-        const centY = pts.reduce((s, p) => s + p[1], 0) / pts.length;
-        ctx.fillText('Erasing...', centX, centY);
+        const centX = polygon.reduce((s, p) => s + p[0], 0) / polygon.length;
+        const centY = polygon.reduce((s, p) => s + p[1], 0) / polygon.length;
+        ctx.fillText(mode === 'protect' ? 'Protecting…' : 'Erasing…', centX, centY);
 
         setTimeout(() => {
-          applyScalpel(pts);
+          applyScalpel(polygon, { outside: mode === 'protect' });
           ctx.clearRect(0, 0, el.clientWidth, el.clientHeight);
         }, 30);
       } else {
@@ -1220,8 +1754,12 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   ) => {
     const viewport = getViewport3d();
     if (!viewport) return;
-    const volume = getActiveVolume();
+    // The grow edits the ORIGINAL volume (see applyScalpel): smoothed display
+    // copies are transient and only mirror the diff.
+    const volume = getOriginalVolume();
     if (!volume?.voxelManager || !volume?.imageData) return;
+    const activeVolume = cornerstone.cache.getVolume(activeVolumeIdRef.current) as any;
+    const mirrorVolume = activeVolume && activeVolume !== volume ? activeVolume : null;
 
     saveVolumeBackup();
     setRegionGrowStatus('Growing...');
@@ -1232,9 +1770,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     const totalVoxels = nx * ny * nz;
 
     // Fast path: direct copy of the live VTK scalar array
-    const vtkScalars = imageData.getPointData?.()?.getScalars?.();
-    const vtkScalarData = vtkScalars?.getData?.();
-    const scalarData = vtkScalarData || volume.voxelManager.getCompleteScalarDataArray();
+    const scalarData = volume.voxelManager.getCompleteScalarDataArray();
     if (!scalarData) return;
 
     const toIdx = (i: number, j: number, k: number) => k * nx * ny + j * nx + i;
@@ -1306,39 +1842,6 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
     console.log(`[RegionGrow] Found ${regionSize} voxels in region`);
 
-    // Cache slice arrays for fast writes
-    const sliceDataCache: { [kk: number]: any } = {};
-    const getSliceData = (kk: number) => {
-      if (sliceDataCache[kk] !== undefined) return sliceDataCache[kk];
-      if (!volume.imageIds || !volume.imageIds[kk]) {
-        sliceDataCache[kk] = null;
-        return null;
-      }
-      try {
-        const imageId = volume.imageIds[kk];
-        const image = cornerstone.cache.getImage(imageId);
-        if (image) {
-          let sliceData = null;
-          if (image.voxelManager && typeof image.voxelManager.getScalarData === 'function') {
-            sliceData = image.voxelManager.getScalarData();
-          }
-          if (!sliceData && typeof image.getPixelData === 'function') {
-            sliceData = image.getPixelData();
-          }
-          const legacyPixelData = (image as { pixelData?: ReturnType<cornerstone.Types.IImage['getPixelData']> }).pixelData;
-          if (!sliceData && legacyPixelData) {
-            sliceData = legacyPixelData;
-          }
-          sliceDataCache[kk] = sliceData;
-          return sliceData;
-        }
-      } catch (e) {
-        console.error('[Scalpel] Error fetching slice image for regiongrow:', e);
-      }
-      sliceDataCache[kk] = null;
-      return null;
-    };
-
     // Erase everything OUTSIDE the region.
     // The erase value must be in the array's STORED units, not raw HU: writing
     // −1024 into an UNSIGNED (Uint16) CT array wraps to a huge dense value, so
@@ -1347,22 +1850,22 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     // shouldEraseVoxel() then skips air / already-transparent voxels so we don't
     // rewrite (and on unsigned data, corrupt) the background.
     const ERASE_VALUE = getTransparentVoxelValue(volume);
+    const MIRROR_ERASE_VALUE = mirrorVolume ? getTransparentVoxelValue(mirrorVolume) : ERASE_VALUE;
+    const writeVoxel = makeVoxelWriter(volume);
+    const mirrorWrite = mirrorVolume ? makeVoxelWriter(mirrorVolume) : null;
+    const recorder = createEditRecorder();
     let erased = 0;
     const modifiedSlices = new Set<number>();
-    const vm = volume.voxelManager;
     for (let k = 0; k < nz; k++) {
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
           const idx = toIdx(i, j, k);
-          if (!mask[idx] && shouldEraseVoxel(scalarData[idx], ERASE_VALUE)) {
+          const hu = scalarData[idx];
+          if (!mask[idx] && shouldEraseVoxel(hu, ERASE_VALUE)) {
+            recorder.record(idx, hu);
+            writeVoxel(i, j, k, ERASE_VALUE);
+            if (mirrorWrite) mirrorWrite(i, j, k, MIRROR_ERASE_VALUE);
             scalarData[idx] = ERASE_VALUE;
-            vm.setAtIJK(i, j, k, ERASE_VALUE); // Dual-write!
-
-            const sliceData = getSliceData(k);
-            if (sliceData) {
-              sliceData[j * nx + i] = ERASE_VALUE;
-            }
-
             modifiedSlices.add(k);
             erased++;
           }
@@ -1373,6 +1876,9 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
     console.log(`[RegionGrow] Erased ${erased} voxels outside region`);
 
     // Mark each modified slice as updated in the volume's OpenGL texture
+    if (mirrorVolume) {
+      flagVolumeTexture(mirrorVolume, modifiedSlices);
+    }
     if (volume.vtkOpenGLTexture?.setUpdatedFrame) {
       for (const kk of modifiedSlices) {
         try {
@@ -1403,8 +1909,16 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       engine?.render(); // refresh all viewports (MPRs) in the engine
     } catch { /* ignore */ }
 
-    setRegionGrowStatus(`Isolated ${regionSize.toLocaleString()} voxels (${modifiedSlices.size} slices)`);
-  }, [volumeId, saveVolumeBackup, renderingEngineId, getTransparentVoxelValue]);
+    // Record the operation for single-step undo (bounded; oversized isolations
+    // stay unrecorded and can only be reverted via reset-all).
+    const recorded = editHistoryRef.current.push(recorder.finish());
+    setEditDepth(editHistoryRef.current.depth);
+
+    setRegionGrowStatus(
+      `Isolated ${regionSize.toLocaleString()} voxels (${modifiedSlices.size} slices)` +
+      (recorded ? '' : ' — too large for step undo, use Reset all'),
+    );
+  }, [volumeId, saveVolumeBackup, getOriginalVolume, getTransparentVoxelValue, makeVoxelWriter, flagVolumeTexture, renderingEngineId]);
 
   // Handle seed picking from 3D viewport click
   useEffect(() => {
@@ -1424,7 +1938,9 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       const worldTarget = (viewport as any).canvasToWorld?.([cx, cy]) as number[] | undefined;
       if (!worldTarget) { setRegionGrowStatus('Could not map click to world'); return; }
 
-      const volume = getActiveVolume();
+      // Seed on the ORIGINAL volume — the grow operates on it, and the
+      // smoothed display copy's Gaussian would shift HU values.
+      const volume = getOriginalVolume();
       if (!volume?.imageData) return;
       const imageData = volume.imageData;
       const vm = volume.voxelManager;
@@ -1501,7 +2017,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
       el.removeEventListener('click', onClick, true);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [regionGrowMode, volumeId, regionGrowHuMin, regionGrowHuMax, applyRegionGrow]);
+  }, [regionGrowMode, volumeId, regionGrowHuMin, regionGrowHuMax, applyRegionGrow, getOriginalVolume]);
 
   // Pick the seed without asking the user to aim at anything.
   //
@@ -1510,7 +2026,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   // biggest connected thing inside the contrast window" is the heart — which is
   // exactly the separation HU thresholding alone cannot make.
   const autoIsolate = useCallback(() => {
-    const volume = getActiveVolume();
+    const volume = getOriginalVolume();
     if (!volume?.imageData || !volume?.imageIds?.length) {
       setRegionGrowStatus('Volume not ready');
       return;
@@ -1551,7 +2067,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
         setRegionGrowStatus(e instanceof Error ? e.message : 'Auto seed failed');
       }
     }, 0);
-  }, [getActiveVolume, regionGrowHuMin, regionGrowHuMax, applyRegionGrow, clipEnabled, clipBox]);
+  }, [getOriginalVolume, regionGrowHuMin, regionGrowHuMax, applyRegionGrow, clipEnabled, clipBox]);
 
   const BASE_COLOR = '20 -3024 0 0 0 67.0106 0.54902 0.25098 0.14902 251.105 0.882353 0.603922 0.290196 439.291 1 0.937033 0.954531 3071 0.827451 0.658824 1';
 
@@ -1583,21 +2099,27 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
         opacityStr = count + ' ' + pts.map(([h, o]) => `${h} ${o.toFixed(4)}`).join(' ');
       }
 
+      const curShading = shadingStateRef.current;
       viewport.setProperties({
         preset: {
           name: `crop-${Date.now()}`,
           scalarOpacity: opacityStr,
           colorTransfer: BASE_COLOR,
-          gradientOpacity: '4 0 1 255 1',
-          specularPower: '10', specular: '0.2', shade: '1',
-          ambient: '0.1', diffuse: '0.9', interpolation: '1',
+          gradientOpacity: EDGE_ENHANCING_GRADIENT_OPACITY,
+          specularPower: String(curShading.specularPower),
+          specular: String(curShading.specular),
+          shade: '1',
+          ambient: String(curShading.ambient),
+          diffuse: String(curShading.diffuse),
+          interpolation: '1',
         } as any,
       });
       reassert3dQuality();
+      applyShadingConfig(curShading, true);
     } catch (e) {
       console.warn('[HUCrop] Error:', e);
     }
-  }, []);
+  }, [reassert3dQuality, applyShadingConfig]);
 
   // Throttle live window/gamma dragging to one transfer-function rebuild per
   // animation frame — keeps the 3D render responsive during a drag.
@@ -1612,6 +2134,24 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
   useEffect(() => () => {
     if (huCropRafRef.current !== null) cancelAnimationFrame(huCropRafRef.current);
   }, []);
+
+  // Single entry point for the bone-clearing workflow: crop to the heart
+  // region, open the contrast HU window, and set the scalpel to front depth.
+  // Actual bone removal stays manual (Scalpel / Isolate) — an HU window alone
+  // is a display filter, not a completed anatomical cleanup.
+  const prepHeartWorkflow = useCallback(() => {
+    const b = { xMin: 25, xMax: 80, yMin: 0, yMax: 55, zMin: 50, zMax: 90 };
+    setClipBox(b);
+    setClipEnabled(true);
+    applyClipBox(true, b);
+    setHuCropMin(100);
+    setHuCropMax(500);
+    setHuCropEnabled(true);
+    applyHuCrop(true, 100, 500, huGamma);
+    setScalpelDepth('front');
+    setScalpelMode('off');
+    setHeartPrepStatus('Heart region cropped + HU window 100–500. Remove leftover bone with Scalpel ▸ Erase (front depth); Undo / Reset all can revert every step.');
+  }, [applyClipBox, applyHuCrop, huGamma]);
 
   // Switch the 3D viewport between the cinematic composite VR and a DRR (X-ray
   // fluoroscopy simulation). DRR uses VTK's additive-intensity blend so the GPU
@@ -1654,7 +2194,10 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
       // VTK ADDITIVE_INTENSITY_BLEND = 4. Cornerstone's BlendModes enum does not
       // expose it, so set it on the underlying vtk mapper directly.
-      const actor = viewport.getDefaultActor()?.actor;
+      const actor = viewport.getDefaultActor()?.actor as any;
+      const prop = actor?.getProperty?.();
+      prop?.setLocalAmbientOcclusion?.(false);
+      prop?.setVolumetricScatteringBlending?.(0);
       const mapper = actor?.getMapper?.() as {
         setBlendModeToAdditiveIntensity?: () => void;
         setBlendMode?: (m: number) => void;
@@ -2163,7 +2706,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
         )}
       </div>
 
-      {/* Shading presets row (Cinematic) */}
+      {/* Shading presets row (Cinematic + LAO / Global Illum + Sun Light) */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
         <span style={{ fontSize: '10px', color: 'var(--text-muted)', width: 50, flexShrink: 0 }}>Shading:</span>
         {(Object.keys(SHADING_PRESETS) as ShadingPreset[]).map(k => (
@@ -2171,35 +2714,90 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
             key={k}
             className={`render-mode-btn ${shadingPreset === k ? 'active' : ''}`}
             onClick={() => applyShadingPreset(k)}
-            title={`${SHADING_PRESETS[k].label} shading`}
+            title={SHADING_PRESETS[k].desc}
             style={{ fontSize: '10px', padding: '2px 6px' }}
           >
             {SHADING_PRESETS[k].label}
           </button>
         ))}
+        <div className="toolbar-divider" style={{ margin: '0 2px' }} />
+        <button
+          className={`render-mode-btn ${lightDragMode ? 'active' : ''}`}
+          onClick={() => setLightDragMode((v) => !v)}
+          title="Drag on 3D view to change light direction (or hold Alt + drag anytime)"
+          style={{ fontSize: '10px', padding: '2px 6px', color: lightDragMode || isDraggingLight ? '#ffd54f' : undefined }}
+        >
+          ☀ {sunEl}°/{sunAz}°
+        </button>
         <div style={{ flex: 1 }} />
         <button
           className={`render-mode-btn ${showAdvanced ? 'active' : ''}`}
           onClick={() => setShowAdvanced(!showAdvanced)}
-          title="Advanced shading controls"
+          title="Advanced shading, LAO, Volumetric Shadow & Light controls"
           style={{ fontSize: '10px', padding: '2px 6px' }}
         >
           ⚙
         </button>
       </div>
 
-      {panelExpanded && (<>
-
-      {/* Advanced shading sliders (collapsible) */}
+      {/* Advanced shading + volumetric lighting sliders (accessible even when tool deck is collapsed) */}
       {showAdvanced && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, padding: '4px 0', borderTop: '1px solid var(--border)' }}>
           <SliderRow label="Ambient" value={ambient} min={0} max={1} step={0.01} onChange={(v) => handleShadingSlider('ambient', v)} />
           <SliderRow label="Diffuse" value={diffuse} min={0} max={1} step={0.01} onChange={(v) => handleShadingSlider('diffuse', v)} />
           <SliderRow label="Specular" value={specular} min={0} max={1} step={0.01} onChange={(v) => handleShadingSlider('specular', v)} />
           <SliderRow label="Shininess" value={specularPower} min={1} max={128} step={1} onChange={(v) => handleShadingSlider('specularPower', v)} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontSize: '10px', color: 'var(--text-muted)', width: 65, flexShrink: 0 }}>Cavity AO</span>
+            <button
+              className={`render-mode-btn ${laoEnabled && vsb === 0 ? 'active' : ''}`}
+              onClick={() => {
+                const nextLao = !laoEnabled;
+                setLaoEnabled(nextLao);
+                const nextCfg = {
+                  ...shadingStateRef.current,
+                  lao: nextLao,
+                  vsb: nextLao ? 0 : shadingStateRef.current.vsb,
+                  ambient: nextLao && shadingStateRef.current.ambient < 0.05 ? 0.22 : shadingStateRef.current.ambient,
+                };
+                if (nextLao) {
+                  setVsb(0);
+                  if (ambient < 0.05) setAmbient(0.22);
+                }
+                applyShadingConfig(nextCfg);
+              }}
+              style={{ fontSize: '10px', padding: '1px 8px' }}
+              title="VTK Local Ambient Occlusion (requires Vol Shadow = 0 and Ambient > 0)"
+            >
+              {laoEnabled && vsb === 0 ? 'LAO ON' : 'LAO OFF'}
+            </button>
+            <button
+              className="render-mode-btn"
+              onClick={() => {
+                setSunEl(26);
+                setSunAz(34);
+                applySunLight(26, 34, true);
+              }}
+              style={{ fontSize: '10px', padding: '1px 6px', marginLeft: 'auto' }}
+              title="Reset directional sun light to default (El 26° / Az 34°)"
+            >
+              Reset Sun
+            </button>
+          </div>
+          {laoEnabled && vsb === 0 && (
+            <SliderRow label="AO Rays" value={laoKernelSize} min={4} max={28} step={1} onChange={(v) => handleShadingSlider('laoKernelSize', v)} />
+          )}
+          <SliderRow label="Vol Shadow" value={vsb} min={0} max={0.95} step={0.05} onChange={(v) => handleShadingSlider('vsb', v)} />
+          {vsb > 0 && (
+            <SliderRow label="GI Reach" value={giReach} min={0.05} max={1} step={0.05} onChange={(v) => handleShadingSlider('giReach', v)} />
+          )}
+          <SliderRow label="Sun El" value={sunEl} min={-80} max={80} step={1} unit="°" onChange={(v) => { setSunEl(v); applySunLight(v, sunAz, true); }} />
+          <SliderRow label="Sun Az" value={sunAz} min={-180} max={180} step={1} unit="°" onChange={(v) => { setSunAz(v); applySunLight(sunEl, v, true); }} />
           <SliderRow label="Quality" value={sampleQuality} min={0.25} max={2} step={0.05} onChange={handleSampleQuality} />
         </div>
       )}
+
+      {panelExpanded && (<>
 
       {/* Scene presets + Tissue Visibility toggles */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 3, padding: '4px 0', borderTop: '1px solid var(--border)', flexWrap: 'wrap' }}>
@@ -2307,20 +2905,61 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
         )}
       </div>
 
-      {/* Scalpel tool row */}
+      {/* Scalpel tool row — erase inside a drawn/rectangular region, or erase
+          everything OUTSIDE a region to protect it. Depth scope is explicit:
+          'front' stops at the air gap behind the frontmost structure, 'full'
+          walks the whole ray (the old behaviour). */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '4px 0', borderTop: '1px solid var(--border)', flexWrap: 'wrap' }}>
         <span style={{ fontSize: '10px', color: 'var(--text-muted)', flexShrink: 0 }}>Scalpel:</span>
         <button
           className={`render-mode-btn ${scalpelMode === 'draw' ? 'active' : ''}`}
           onClick={() => setScalpelMode(scalpelMode === 'draw' ? 'off' : 'draw')}
-          title="Draw freehand to erase structures"
+          title="Erase the drawn region (freehand). Esc cancels. Depth: front structure only — switch to Full for the whole ray."
           style={{ fontSize: '10px', padding: '2px 8px', fontWeight: 600, color: scalpelMode === 'draw' ? '#ff3c3c' : undefined }}
         >
-          {scalpelMode === 'draw' ? '[ Drawing... ]' : 'Erase'}
+          {scalpelMode === 'draw' ? '[ Drawing… ]' : 'Erase'}
         </button>
-        <button className="render-mode-btn" onClick={undoScalpel}
-          title="Undo all scalpel edits" style={{ fontSize: '10px', padding: '2px 8px' }}
-          disabled={!scalpelHasBackup}>Undo</button>
+        <button
+          className={`render-mode-btn ${scalpelMode === 'rect' ? 'active' : ''}`}
+          onClick={() => setScalpelMode(scalpelMode === 'rect' ? 'off' : 'rect')}
+          title="Erase a rectangular region (drag a box). Esc cancels."
+          style={{ fontSize: '10px', padding: '2px 8px', fontWeight: 600, color: scalpelMode === 'rect' ? '#ff3c3c' : undefined }}
+        >
+          {scalpelMode === 'rect' ? '[ Box… ]' : 'Rect'}
+        </button>
+        <button
+          className={`render-mode-btn ${scalpelMode === 'protect' ? 'active' : ''}`}
+          onClick={() => setScalpelMode(scalpelMode === 'protect' ? 'off' : 'protect')}
+          title="Protect: draw the structure to KEEP — everything outside the drawn region is erased. Esc cancels."
+          style={{ fontSize: '10px', padding: '2px 8px', fontWeight: 600, color: scalpelMode === 'protect' ? '#3ecf8e' : undefined }}
+        >
+          {scalpelMode === 'protect' ? '[ Protecting… ]' : 'Protect'}
+        </button>
+        <span className="toolbar-divider" style={{ margin: '0 2px' }} />
+        <span style={{ fontSize: '10px', color: 'var(--text-muted)', flexShrink: 0 }}>Depth:</span>
+        <button
+          className={`render-mode-btn ${scalpelDepth === 'front' ? 'active' : ''}`}
+          onClick={() => setScalpelDepth('front')}
+          title="Front structure only: erase stops at the first air gap, so a rib is removed while the heart behind it is spared"
+          style={{ fontSize: '10px', padding: '2px 6px' }}
+        >
+          Front
+        </button>
+        <button
+          className={`render-mode-btn ${scalpelDepth === 'full' ? 'active' : ''}`}
+          onClick={() => setScalpelDepth('full')}
+          title="Full depth: erase along the entire ray — destructive behind the drawn region too (explicit choice)"
+          style={{ fontSize: '10px', padding: '2px 6px' }}
+        >
+          Full
+        </button>
+        <span className="toolbar-divider" style={{ margin: '0 2px' }} />
+        <button className="render-mode-btn" onClick={undoLastEdit}
+          title="Undo the last erase operation (one step per operation)" style={{ fontSize: '10px', padding: '2px 8px' }}
+          disabled={editDepth === 0}>Undo{editDepth > 0 ? ` (${editDepth})` : ''}</button>
+        <button className="render-mode-btn" onClick={resetAllEdits}
+          title="Reset all edits — restore the original volume" style={{ fontSize: '10px', padding: '2px 8px' }}
+          disabled={!hasBaseline}>Reset all</button>
       </div>
 
       {/* Region Growing — seed-based 3D flood fill to isolate cardiac chambers */}
@@ -2353,9 +2992,9 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
             title="Aorta / great vessels — brighter opacified lumen (250-600 HU)" style={{ fontSize: '10px', padding: '2px 6px' }}>Aorta</button>
           <button className="render-mode-btn" onClick={() => { setRegionGrowHuMin(500); setRegionGrowHuMax(2000); }}
             title="Bone only (500-2000 HU)" style={{ fontSize: '10px', padding: '2px 6px' }}>Bone</button>
-          <button className="render-mode-btn" onClick={undoScalpel}
-            title="Undo — restore original volume" style={{ fontSize: '10px', padding: '2px 6px' }}
-            disabled={!scalpelHasBackup}>Undo</button>
+          <button className="render-mode-btn" onClick={undoLastEdit}
+            title="Undo — revert the last editing operation (scalpel + isolate share the history)" style={{ fontSize: '10px', padding: '2px 6px' }}
+            disabled={editDepth === 0}>Undo</button>
         </div>
         {/* HU range sliders */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 3 }}>
@@ -2379,7 +3018,7 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
 
       {/* Crop — bounding box to hide chest wall / spine / ribs */}
       <div style={{ padding: '4px 0', borderTop: '1px solid var(--border)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: clipEnabled ? 4 : 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: clipEnabled ? 4 : 0, flexWrap: 'wrap' }}>
           <span style={{ fontSize: '10px', color: 'var(--text-muted)', flexShrink: 0 }}>Crop:</span>
           <button
             className={`render-mode-btn ${clipEnabled ? 'active' : ''}`}
@@ -2397,11 +3036,21 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
             const b = { xMin: 25, xMax: 80, yMin: 0, yMax: 55, zMin: 50, zMax: 90 };
             setClipBox(b); setClipEnabled(true); applyClipBox(true, b);
           }} style={{ fontSize: '10px', padding: '2px 6px' }} title="Isolate heart region (anterior, upper chest)">Heart</button>
+          <button className="render-mode-btn" onClick={prepHeartWorkflow}
+            title="One-click heart workflow: crop to the heart region + HU window 100–500 HU + front-depth scalpel. Then erase leftover ribs/sternum with Scalpel; Undo / Reset all are always available."
+            style={{ fontSize: '10px', padding: '2px 8px', fontWeight: 600 }}
+          >Heart Prep</button>
           <button className="render-mode-btn" onClick={() => {
             const b = { xMin: 0, xMax: 100, yMin: 0, yMax: 100, zMin: 0, zMax: 100 };
             setClipBox(b); setClipEnabled(false); applyClipBox(false, b);
+            setHeartPrepStatus(null);
           }} style={{ fontSize: '10px', padding: '2px 6px' }}>Reset</button>
         </div>
+        {heartPrepStatus && (
+          <div style={{ fontSize: '10px', color: '#4caf50', marginTop: 2, padding: '2px 4px' }}>
+            {heartPrepStatus}
+          </div>
+        )}
         {clipEnabled && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             {/* Anatomical labels (LPS): +X = Left, +Y = Posterior, +Z = Superior.
@@ -2418,7 +3067,14 @@ export function RenderModeSelector({ renderingEngineId, volumeId }: Props) {
                 <span style={{ fontSize: '9px', color: 'var(--text-muted)', width: 40, textAlign: 'right' }} title={key}>{label}</span>
                 <input type="range" min={0} max={100} value={clipBox[key]}
                   onChange={(e) => {
-                    const next = { ...clipBox, [key]: Number(e.target.value) };
+                    const v = Number(e.target.value);
+                    // Bounds must never invert (min > max would clip the whole
+                    // volume away). Push the opposite bound instead of crossing.
+                    const oppositeKey = { xMin: 'xMax', xMax: 'xMin', yMin: 'yMax', yMax: 'yMin', zMin: 'zMax', zMax: 'zMin' }[key] as keyof typeof clipBox;
+                    const next = { ...clipBox, [key]: v };
+                    next[oppositeKey] = key.endsWith('Min')
+                      ? Math.max(next[oppositeKey], v)
+                      : Math.min(next[oppositeKey], v);
                     setClipBox(next);
                     scheduleClipBox(next);
                   }}

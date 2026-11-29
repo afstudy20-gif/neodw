@@ -22,6 +22,7 @@ import { MetadataPanel } from './components/MetadataPanel';
 import { SegmentationPanel } from './components/SegmentationPanel';
 import { VolumeStats } from './components/VolumeStats';
 import { RenderModeSelector } from './components/RenderModeSelector';
+import { Lumen3DView } from './lumen3d/Lumen3DView';
 import { SeriesPanel } from './components/SeriesPanel';
 import { TAVIPanel, TAVIPanelHandle } from './components/TAVIPanel';
 import { ViewAnglePresets } from './components/ViewAnglePresets';
@@ -153,6 +154,7 @@ export default function App({ onBack, initialFiles, initialSeries, initialPanel 
   const [reportExpanded, setReportExpanded] = useState(false);
   const [volumeResults, setVolumeResults] = useState<VolumeResult[]>([]);
   const [viewportMode, setViewportMode] = useState<ViewportMode>('standard');
+  const [lumenShowMprSplit, setLumenShowMprSplit] = useState(true);
   const [hide3dPanel, setHide3dPanel] = useState(true);
   const [pseudoPcctOpen, setPseudoPcctOpen] = useState(false);
   const renderingEngineRef = useRef<cornerstone.RenderingEngine | null>(null);
@@ -1025,6 +1027,25 @@ export default function App({ onBack, initialFiles, initialSeries, initialPanel 
                   resizeViewports();
                 }
               }}>3D</button>
+              <button
+                className={`toolbar-btn ${viewportMode === 'lumen-3d' ? 'active' : ''}`}
+                title="KaloLumen-style real-time multi-layer Marching Cubes surface & hollow lumen viewer with per-layer section planes + live MPR sync"
+                onClick={() => {
+                  if (viewportMode === 'lumen-3d') {
+                    setViewportMode('standard');
+                    setRightPanel(null);
+                    setReportExpanded(false);
+                    resizeViewports();
+                  } else {
+                    setViewportMode('lumen-3d');
+                    setRightPanel(null);
+                    setReportExpanded(false);
+                    resizeViewports();
+                  }
+                }}
+              >
+                Lumen 3D
+              </button>
             </>
           )}
         </div>
@@ -1039,12 +1060,36 @@ export default function App({ onBack, initialFiles, initialSeries, initialPanel 
       )}
 
       {!activeSeries ? null : (
-        <div className={`main-content ${viewportMode === 'tavi-oblique' || viewportMode === 'tavi-crosshair' ? 'main-content--tavi-oblique' : ''} ${viewportMode === 'volume-3d' ? 'main-content--volume-3d' : ''}`}>
-          {viewportMode !== 'volume-3d' && seriesList.length > 0 && (
+        <div className={`main-content ${viewportMode === 'tavi-oblique' || viewportMode === 'tavi-crosshair' ? 'main-content--tavi-oblique' : ''} ${viewportMode === 'volume-3d' || viewportMode === 'lumen-3d' ? 'main-content--volume-3d' : ''}`}>
+          {viewportMode !== 'volume-3d' && viewportMode !== 'lumen-3d' && seriesList.length > 0 && (
             <SeriesPanel seriesList={seriesList} activeSeriesUID={activeSeries?.seriesInstanceUID || ''} onSelectSeries={loadSeries} onOpen2DViewer={open2DViewer} isLoading={isLoading} />
           )}
 
-          <div style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column', minWidth: 0, visibility: rightPanel === 'tavi' && reportExpanded ? 'hidden' : 'visible' }}>
+          {viewportMode === 'lumen-3d' && (
+            <div style={{ flex: lumenShowMprSplit ? '1 1 64%' : '1 1 100%', minWidth: 0, position: 'relative', display: 'flex' }}>
+              <Lumen3DView
+                renderingEngineId={RENDERING_ENGINE_ID}
+                volumeId={VOLUME_ID}
+                hasMprSync={lumenShowMprSplit}
+                showMprSplit={lumenShowMprSplit}
+                onToggleMprSplit={() => {
+                  setLumenShowMprSplit((v) => !v);
+                  resizeViewports({ resetCrosshairs: false });
+                }}
+              />
+            </div>
+          )}
+
+          <div
+            style={{
+              flex: viewportMode === 'lumen-3d' ? (lumenShowMprSplit ? '0 0 36%' : '0 0 0px') : 1,
+              position: 'relative',
+              display: viewportMode === 'lumen-3d' && !lumenShowMprSplit ? 'none' : 'flex',
+              flexDirection: 'column',
+              minWidth: 0,
+              visibility: rightPanel === 'tavi' && reportExpanded ? 'hidden' : 'visible',
+            }}
+          >
             <ViewportGrid hide3d={hide3dPanel && viewportMode === 'standard'} mode={viewportMode} />
 
             {/* 3D mode: overlay controls on bottom-left of viewport */}
@@ -1069,7 +1114,7 @@ export default function App({ onBack, initialFiles, initialSeries, initialPanel 
             )}
           </div>
 
-          {viewportMode !== 'volume-3d' && (
+          {viewportMode !== 'volume-3d' && viewportMode !== 'lumen-3d' && (
             <>
               <MetadataPanel series={activeSeries} isVisible={showMetadata} onToggle={() => setShowMetadata(!showMetadata)} />
 
