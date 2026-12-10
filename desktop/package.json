@@ -1,0 +1,58 @@
+{
+  "name": "neodw-desktop",
+  "productName": "NeoDW",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NeoDW offline DICOM workstation (desktop shell)",
+  "author": "NeoDW",
+  "license": "UNLICENSED",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis portable --x64 --publish never",
+    "dist:mac": "electron-builder --mac dir --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "uk.drtr.neodw",
+    "productName": "NeoDW",
+    "copyright": "NeoDW. Research use only, not a medical device.",
+    "directories": {
+      "output": "release",
+      "buildResources": "resources"
+    },
+    "files": [
+      "main.cjs",
+      "package.json",
+      {
+        "from": "../dist-desktop",
+        "to": "app-dist",
+        "filter": ["**/*"]
+      }
+    ],
+    "asar": true,
+    "win": {
+      "icon": "resources/icon.png",
+      "artifactName": "NeoDW-${version}-${arch}-${target}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "NeoDW",
+      "artifactName": "NeoDW-Setup-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "NeoDW-Portable-${version}-${arch}.${ext}"
+    },
+    "mac": {
+      "icon": "resources/icon.png",
+      "target": "dir"
+    }
+  }
+}

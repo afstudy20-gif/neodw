@@ -9,7 +9,12 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "desktop:install": "npm --prefix desktop install",
+    "desktop:web": "npm run typecheck && vite build --mode desktop",
+    "desktop:start": "npm run desktop:web && npm --prefix desktop start",
+    "desktop:dist:win": "npm run desktop:web && npm --prefix desktop run dist:win",
+    "desktop:dist:mac": "npm run desktop:web && npm --prefix desktop run dist:mac"
   },
   "dependencies": {
     "@cornerstonejs/core": "^4.20.4",

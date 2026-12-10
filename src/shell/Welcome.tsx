@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'r
 import { LANGS, useI18n } from './i18n';
 import { useTheme } from '../theme/ThemeProvider';
 import type { ModalityRoute } from '../App';
+import { IS_DESKTOP_BUILD } from '../shared/core/desktopRuntime';
 
 interface Props {
   onLaunch: (route: ModalityRoute, files?: File[]) => void;
@@ -397,7 +398,7 @@ export default function Welcome({ onLaunch }: Props) {
                   Akış şeması & grafiksel özet hazırlama aracı. PRISMA 2020, tarayıcıda, kurulum yok. <span className="nd-hero-link-host">flow.drtr.uk ↗</span>
                 </span>
               </a>
-              {!installed && (
+              {!installed && !IS_DESKTOP_BUILD && (
                 <button
                   type="button"
                   className="nd-install-hint"

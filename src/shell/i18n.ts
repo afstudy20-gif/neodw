@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import React from 'react';
+import { IS_DESKTOP_BUILD } from '../shared/core/desktopRuntime';
 
 export type Lang = 'tr' | 'en' | 'de' | 'es' | 'hi' | 'zh';
 
@@ -485,6 +486,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     let stored: string | null = null;
     try { stored = localStorage.getItem(STORAGE_KEY + '_explicit'); } catch {}
     if (stored === '1') return; // user already chose manually — skip
+    if (IS_DESKTOP_BUILD) return; // offline desktop shell: no network lookups
     let cancelled = false;
     (async () => {
       try {

@@ -41,6 +41,18 @@ npm run build      # typecheck + production bundle
 npm run preview    # serve build locally
 ```
 
+### Offline desktop app (Windows / macOS)
+
+An Electron shell in [`desktop/`](desktop/) runs the same bundle without a server or network, served from a private `app://` origin with COOP/COEP so `SharedArrayBuffer` keeps working.
+
+```bash
+npm run desktop:install    # once: Electron + electron-builder
+npm run desktop:start      # build dist-desktop/ and open the app
+npm run desktop:dist:win   # Windows NSIS installer + portable .exe (x64), cross-builds from macOS
+```
+
+CI: `.github/workflows/desktop-windows.yml` (manual or `desktop-v*` tag) builds the Windows artifacts on `windows-latest`. User guide (Turkish): [`docs/WINDOWS_KURULUM.md`](docs/WINDOWS_KURULUM.md).
+
 ### Cross-origin isolation
 
 `SharedArrayBuffer` (faster multi-threaded WASM in Cornerstone) needs a cross-origin isolated page (`Cross-Origin-Opener-Policy: same-origin` plus a `Cross-Origin-Embedder-Policy`).

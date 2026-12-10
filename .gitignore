@@ -71,3 +71,6 @@ Thumbs.db
 *.tar.xz
 *.tar.zst
 ```
+# Desktop (Electron) build outputs
+dist-desktop/
+desktop/release/

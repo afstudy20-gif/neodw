@@ -22,6 +22,7 @@ import './styles/shell.css';
 // vite.config.ts) promote it immediately. Activation reloads the page
 // silently so the user sees fresh code without manual cache-clearing.
 import { registerSW } from 'virtual:pwa-register';
+import { IS_DESKTOP_BUILD } from './shared/core/desktopRuntime';
 
 const isLocalDevHost =
   import.meta.env.DEV &&
@@ -34,7 +35,9 @@ if (isLocalDevHost && 'serviceWorker' in navigator) {
     .catch((err) => console.warn('[pwa] localhost cleanup skipped:', err));
 }
 
-if (!isLocalDevHost && 'serviceWorker' in navigator) {
+// The offline desktop shell (Electron, app:// origin) ships its files inside
+// the installer, so a service worker adds nothing there.
+if (!isLocalDevHost && !IS_DESKTOP_BUILD && 'serviceWorker' in navigator) {
   try {
     const updateSW = registerSW({
       immediate: true,
