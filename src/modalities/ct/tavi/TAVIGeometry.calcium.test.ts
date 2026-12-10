@@ -5,23 +5,23 @@ describe('TAVIGeometry.calciumResultForPixelValues', () => {
   it('scores zero when every pixel is below 130 HU', () => {
     const px = Float32Array.from([0, 50, 100, 129]);
     const r = TAVIGeometry.calciumResultForPixelValues(px, 1, 850);
-    expect(r.agatstonScore2D).toBe(0);
+    expect(r.researchCalciumScore2D).toBe(0);
     expect(r.samplesAboveThreshold).toBe(0);
     expect(r.fractionAboveThreshold).toBe(0);
   });
 
   it('applies the 130/200/300/400 density-factor ladder (pixelArea=1)', () => {
-    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([130]), 1, 850).agatstonScore2D).toBe(1);
-    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([200]), 1, 850).agatstonScore2D).toBe(2);
-    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([300]), 1, 850).agatstonScore2D).toBe(3);
-    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([400]), 1, 850).agatstonScore2D).toBe(4);
+    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([130]), 1, 850).researchCalciumScore2D).toBe(1);
+    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([200]), 1, 850).researchCalciumScore2D).toBe(2);
+    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([300]), 1, 850).researchCalciumScore2D).toBe(3);
+    expect(TAVIGeometry.calciumResultForPixelValues(Float32Array.from([400]), 1, 850).researchCalciumScore2D).toBe(4);
   });
 
   it('Agatston is independent of thresholdHU; only the dense fraction tracks it', () => {
     const px = Float32Array.from([100, 500, 900, 1300]);
     const a = TAVIGeometry.calciumResultForPixelValues(px, 1, 850);
     const b = TAVIGeometry.calciumResultForPixelValues(px, 1, 1200);
-    expect(a.agatstonScore2D).toBe(b.agatstonScore2D); // fixed 130/400 bands
+    expect(a.researchCalciumScore2D).toBe(b.researchCalciumScore2D); // fixed 130/400 bands
     expect(a.samplesAboveThreshold).toBe(2); // 900, 1300 ≥ 850
     expect(b.samplesAboveThreshold).toBe(1); // only 1300 ≥ 1200
   });
@@ -35,7 +35,7 @@ describe('TAVIGeometry.calciumResultForPixelValues', () => {
 
   it('guards against an empty array (no div-by-zero)', () => {
     const r = TAVIGeometry.calciumResultForPixelValues(new Float32Array(0), 1, 850);
-    expect(r.agatstonScore2D).toBe(0);
+    expect(r.researchCalciumScore2D).toBe(0);
     expect(r.fractionAboveThreshold).toBe(0);
     expect(r.totalSamples).toBe(0);
   });

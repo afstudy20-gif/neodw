@@ -159,49 +159,71 @@ export function surgicalFrameProfile(
   };
 }
 
+/** Sub/supra-annular deployment split preset. '80/20' → 20% of the frame
+ *  length sub-annular; '90/10' → 10%. */
+export type DeploymentRatio = '80/20' | '90/10';
+
 /**
- * Position a frame profile relative to the annular plane given the implant
- * depth and deployment ratio.
+ * Implant depth (mm) implied by a deployment-ratio preset for a given frame.
  *
- * The deployment ratio is the sub/supra-annular split for self-expanding frames:
- * '80/20' → 80% of the frame sits supra-annular, 20% sub; '90/10' → 90/10.
- * Balloon-expandable frames are short and are simply centred with the inflow
- * slightly below the annulus by `implantDepthMm`.
+ * '80/20' means 20% of the frame length sits sub-annular, so the inflow lands
+ * at totalHeight × 0.2 below the annulus. This is a PRESET that computes a
+ * depth for `positionFrame`; the ratio itself never shifts the frame. A manual
+ * depth entry equal to this value produces the identical placement.
+ */
+export function implantDepthForRatio(
+  profile: FrameProfile,
+  deploymentRatio: DeploymentRatio,
+): number {
+  const subFraction = deploymentRatio === '80/20' ? 0.2 : 0.1;
+  return profile.totalHeightMm * subFraction;
+}
+
+/**
+ * Position a frame profile relative to the annular plane.
  *
- * Returns the SAME rings but with their heightAboveAnnulusMm shifted so the
- * inflow sits at -implantDepthMm (sub-annular) and the distribution matches the
- * requested ratio.
+ * `implantDepthMm` is the SINGLE source of truth for the axial placement: the
+ * inflow ring lands at exactly −implantDepthMm (sub-annular); every other ring
+ * keeps its spacing. Deployment-ratio presets go through
+ * `implantDepthForRatio` to COMPUTE this depth; they add no second shift.
+ * (Sessions are in-memory only, so no serialized-state migration is needed for
+ * the removal of the former ratio offset.)
  */
 export function positionFrame(
   profile: FrameProfile,
   implantDepthMm: number,
-  deploymentRatio: '80/20' | '90/10',
 ): FrameRing[] {
-  // Two controls position the frame along the aortic axis:
-  //  - `implantDepthMm`   : absolute depth of the inflow below the annulus (mm).
-  //  - `deploymentRatio`  : sub/supra-annular split of the frame LENGTH. For a
-  //    self-expanding frame, '80/20' means 80% of the frame sits supra-annular
-  //    and 20% sub-annular. We express this as an offset so the annular plane
-  //    crosses the frame at the requested sub-fraction of its total height.
-  //
-  // The inflow ring (profile.rings[0]) is placed at -implantDepthMm. The
-  // remaining rings keep their proportional spacing but the whole frame is
-  // nudged so the annular plane (height 0) lands at the desired split.
-  const subFraction = deploymentRatio === '80/20' ? 0.2 : 0.1;
-
-  // Without an implant-depth bias, place the annular crossing at subFraction of
-  // the height below the top. Combine with the explicit implant depth so the
-  // operator's depth slider always wins for the inflow position.
-  const annularCrossHeight = profile.totalHeightMm * subFraction;
-
   return profile.rings.map((ring) => ({
-    // Shift so ring[0] lands at -implantDepthMm, and the frame's annular-cross
-    // sits at the requested ratio. For short balloon-expandable frames the
-    // ratio term is small relative to the implant-depth term, so the inflow
-    // tracks the depth slider as expected.
-    heightAboveAnnulusMm: ring.heightAboveAnnulusMm - annularCrossHeight - implantDepthMm,
+    heightAboveAnnulusMm: ring.heightAboveAnnulusMm - implantDepthMm,
     radiusMm: ring.radiusMm,
   }));
+}
+
+/**
+ * Project a frame ring (a circle perpendicular to the deployment axis, centred
+ * at `heightMm` along it from the annulus centroid) onto the annulus plane and
+ * return its signed height range above that plane.
+ *
+ * When the deployment axis is tilted relative to the annulus normal, the ring
+ * does not sit at a single height: its centre projects to h·cosθ and its rim
+ * spans ±r·sinθ around that. Both the frame and any ostium landmark measured
+ * against the annulus plane then share the same reference plane, so the
+ * reported distances are comparable. Rigid transforms applied to both vectors
+ * leave the result unchanged (only the axis/normal angle and h, r enter).
+ */
+export function projectedRingHeightRangeMm(
+  heightMm: number,
+  radiusMm: number,
+  axis: TAVIVector3D,
+  planeNormal: TAVIVector3D,
+): { centerMm: number; minMm: number; maxMm: number } {
+  const aLen = Math.hypot(axis.x, axis.y, axis.z) || 1;
+  const nLen = Math.hypot(planeNormal.x, planeNormal.y, planeNormal.z) || 1;
+  const c = (axis.x * planeNormal.x + axis.y * planeNormal.y + axis.z * planeNormal.z) / (aLen * nLen);
+  const s = Math.sqrt(Math.max(0, 1 - c * c));
+  const centerMm = heightMm * c;
+  const spreadMm = Math.abs(radiusMm) * s;
+  return { centerMm, minMm: centerMm - spreadMm, maxMm: centerMm + spreadMm };
 }
 
 /**

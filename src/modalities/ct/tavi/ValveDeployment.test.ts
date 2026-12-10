@@ -4,9 +4,12 @@ import type { ValveFamily, ValveSize } from './TAVIValveDatabase';
 
 function family(type: 'balloon-expandable' | 'self-expanding'): ValveFamily {
   return {
+    id: type === 'balloon-expandable' ? 'sapien-3' : 'evolut-fx',
     name: type === 'balloon-expandable' ? 'Sapien 3' : 'Evolut FX',
     manufacturer: 'test',
     type,
+    commercialStatus: 'active',
+    provenance: { region: 'nominal', ifuVersion: null, source: 'test', lastCheckedDate: null, verification: 'unverified' },
     sizes: [],
   };
 }
@@ -25,7 +28,7 @@ describe('computeDeploymentResult — cover index / oversizing', () => {
       family: family('balloon-expandable'),
       size: size(26),
       annulus: { perimeterMm: 75, areaMm2: 440, minimumDiameterMm: 22, maximumDiameterMm: 26 },
-      frameOutflowHeightMm: 15,
+      frameOutflow: { centerHeightMm: 15, minRimHeightMm: 15, maxRimHeightMm: 15 },
       coronaryHeights: {},
       calciumGrades: { annulus: 0, cusp: 0 },
     });
@@ -39,7 +42,7 @@ describe('computeDeploymentResult — cover index / oversizing', () => {
       family: family('self-expanding'),
       size: size(26),
       annulus: { perimeterMm: 75, areaMm2: 440, minimumDiameterMm: 22, maximumDiameterMm: 26 },
-      frameOutflowHeightMm: 28,
+      frameOutflow: { centerHeightMm: 28, minRimHeightMm: 28, maxRimHeightMm: 28 },
       coronaryHeights: {},
       calciumGrades: { annulus: 0, cusp: 0 },
     });
@@ -53,7 +56,7 @@ describe('computeDeploymentResult — cover index / oversizing', () => {
       family: family('balloon-expandable'),
       size: size(26),
       annulus: { perimeterMm: 75, areaMm2: 440, minimumDiameterMm: 22, maximumDiameterMm: 26 },
-      frameOutflowHeightMm: 15,
+      frameOutflow: { centerHeightMm: 15, minRimHeightMm: 15, maxRimHeightMm: 15 },
       coronaryHeights: {},
       calciumGrades: { annulus: 0, cusp: 0 },
     });
@@ -62,47 +65,68 @@ describe('computeDeploymentResult — cover index / oversizing', () => {
   });
 });
 
-describe('computeDeploymentResult — coronary clearance', () => {
-  it('flags high risk when the frame rim sits above the ostium', () => {
+describe('computeDeploymentResult; rim–ostium geometry', () => {
+  it('reports rim-at-or-above-ostium when the frame rim sits above the ostium (geometry, not risk)', () => {
     const res = computeDeploymentResult({
       family: family('self-expanding'),
       size: size(29),
       annulus: { perimeterMm: 80, areaMm2: 500, minimumDiameterMm: 24, maximumDiameterMm: 28 },
-      frameOutflowHeightMm: 12,
+      frameOutflow: { centerHeightMm: 12, minRimHeightMm: 12, maxRimHeightMm: 12 },
       coronaryHeights: { left: 9, right: 14 },
       calciumGrades: { annulus: 0, cusp: 0 },
     });
     const left = res.coronary.find((c) => c.side === 'left')!;
     expect(left.clearanceMm).toBeCloseTo(-3, 6); // 9 − 12
-    expect(left.risk).toBe('high');
+    expect(left.relation).toBe('rim-at-or-above-ostium');
+    expect(left.note).toMatch(/VTC/);
     const right = res.coronary.find((c) => c.side === 'right')!;
     expect(right.clearanceMm).toBeCloseTo(2, 6); // 14 − 12
-    expect(right.risk).toBe('moderate');
+    expect(right.relation).toBe('rim-near-ostium');
   });
 
-  it('marks low risk when the ostium clears the rim comfortably', () => {
+  it('reports rim-below-ostium when the ostium clears the rim comfortably', () => {
     const res = computeDeploymentResult({
       family: family('balloon-expandable'),
       size: size(26),
       annulus: { perimeterMm: 75, areaMm2: 440, minimumDiameterMm: 22, maximumDiameterMm: 26 },
-      frameOutflowHeightMm: 8,
+      frameOutflow: { centerHeightMm: 8, minRimHeightMm: 8, maxRimHeightMm: 8 },
       coronaryHeights: { left: 16, right: 18 },
       calciumGrades: { annulus: 0, cusp: 0 },
     });
-    expect(res.coronary.every((c) => c.risk === 'low')).toBe(true);
+    expect(res.coronary.every((c) => c.relation === 'rim-below-ostium')).toBe(true);
+    expect(res.unmeasuredCoronarySides).toEqual([]);
   });
 
-  it('omits a side when its height is not measured', () => {
+  it('uses the highest rim point for clearance when the axis is tilted', () => {
+    // Tilted deployment axis: ring centre projects to 12mm but the rim reaches
+    // 16mm on its high side. An ostium at 14mm is therefore overlapped.
+    const res = computeDeploymentResult({
+      family: family('self-expanding'),
+      size: size(29),
+      annulus: { perimeterMm: 80, areaMm2: 500, minimumDiameterMm: 24, maximumDiameterMm: 28 },
+      frameOutflow: { centerHeightMm: 12, minRimHeightMm: 8, maxRimHeightMm: 16 },
+      coronaryHeights: { left: 14 },
+      calciumGrades: { annulus: 0, cusp: 0 },
+    });
+    const left = res.coronary.find((c) => c.side === 'left')!;
+    expect(left.clearanceMm).toBeCloseTo(-2, 6); // 14 − 16 (max rim, not centre)
+    expect(left.relation).toBe('rim-at-or-above-ostium');
+    expect(left.frameOutflowHeightMm).toBeCloseTo(12, 6);
+    expect(left.frameOutflowMaxRimHeightMm).toBeCloseTo(16, 6);
+  });
+
+  it('lists an unmeasured side explicitly instead of silently omitting it', () => {
     const res = computeDeploymentResult({
       family: family('balloon-expandable'),
       size: size(26),
       annulus: { perimeterMm: 75, areaMm2: 440, minimumDiameterMm: 22, maximumDiameterMm: 26 },
-      frameOutflowHeightMm: 8,
+      frameOutflow: { centerHeightMm: 8, minRimHeightMm: 8, maxRimHeightMm: 8 },
       coronaryHeights: { left: 16 },
       calciumGrades: { annulus: 0, cusp: 0 },
     });
     expect(res.coronary).toHaveLength(1);
     expect(res.coronary[0].side).toBe('left');
+    expect(res.unmeasuredCoronarySides).toEqual(['right']);
   });
 });
 
@@ -112,7 +136,7 @@ describe('computeDeploymentResult — PVL indicator', () => {
       family: family('balloon-expandable'),
       size: size(20),
       annulus: { perimeterMm: 90, areaMm2: 600, minimumDiameterMm: 27, maximumDiameterMm: 30 },
-      frameOutflowHeightMm: 10,
+      frameOutflow: { centerHeightMm: 10, minRimHeightMm: 10, maxRimHeightMm: 10 },
       coronaryHeights: {},
       calciumGrades: { annulus: 0, cusp: 0 },
     });
@@ -129,7 +153,7 @@ describe('computeDeploymentResult — PVL indicator', () => {
       family: family('balloon-expandable'),
       size: size(20),
       annulus: { perimeterMm: 90, areaMm2: 600, minimumDiameterMm: 27, maximumDiameterMm: 30 },
-      frameOutflowHeightMm: 10,
+      frameOutflow: { centerHeightMm: 10, minRimHeightMm: 10, maxRimHeightMm: 10 },
       coronaryHeights: {},
       calciumGrades: { annulus: 3, cusp: 2 },
     });
@@ -142,7 +166,7 @@ describe('computeDeploymentResult — PVL indicator', () => {
       family: family('self-expanding'),
       size: size(26),
       annulus: { perimeterMm: 75, areaMm2: 440, minimumDiameterMm: 22, maximumDiameterMm: 26 },
-      frameOutflowHeightMm: 28,
+      frameOutflow: { centerHeightMm: 28, minRimHeightMm: 28, maxRimHeightMm: 28 },
       coronaryHeights: {},
       calciumGrades: { annulus: 3, cusp: 2 },
     });
@@ -155,7 +179,7 @@ describe('computeDeploymentResult — PVL indicator', () => {
       family: family('balloon-expandable'),
       size: size(26),
       annulus: { perimeterMm: 78, areaMm2: 480, minimumDiameterMm: 24, maximumDiameterMm: 25 },
-      frameOutflowHeightMm: 10,
+      frameOutflow: { centerHeightMm: 10, minRimHeightMm: 10, maxRimHeightMm: 10 },
       coronaryHeights: {},
       calciumGrades: { annulus: 0, cusp: 0 },
     });
@@ -167,7 +191,7 @@ describe('computeDeploymentResult — PVL indicator', () => {
       family: family('balloon-expandable'),
       size: size(20),
       annulus: { perimeterMm: 95, areaMm2: 700, minimumDiameterMm: 28, maximumDiameterMm: 34 },
-      frameOutflowHeightMm: 10,
+      frameOutflow: { centerHeightMm: 10, minRimHeightMm: 10, maxRimHeightMm: 10 },
       coronaryHeights: {},
       calciumGrades: { annulus: 3, cusp: 3 },
     });

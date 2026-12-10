@@ -53,12 +53,12 @@ describe('samplePixelValuesInWorldContour', () => {
     const s = samplePixelValuesInWorldContour(vol, contour, NZ, { pixelSpacing: 0.5, padMm: 0 })!;
     const ca = TAVIGeometry.calciumResultForPixelValues(s.pixelValues, s.pixelAreaMm2, 850);
     // Only the dense block contributes (density factor 4 for ≥400 HU).
-    expect(ca.agatstonScore2D).toBeGreaterThan(0);
+    expect(ca.researchCalciumScore2D).toBeGreaterThan(0);
     expect(ca.samplesAboveThreshold).toBe(0); // 500 < 850 threshold, but still scores Agatston
     // Dense block spans voxels i,j ∈ [17,23] → ~7×7mm = ~49mm², ×4 density ≈ 196.
     // Allow a wide band for nearest-neighbour grid discretization.
-    expect(ca.agatstonScore2D).toBeGreaterThan(150);
-    expect(ca.agatstonScore2D).toBeLessThan(260);
+    expect(ca.researchCalciumScore2D).toBeGreaterThan(150);
+    expect(ca.researchCalciumScore2D).toBeLessThan(260);
   });
 
   it('excludes the notch of a concave (L-shaped) polygon', () => {

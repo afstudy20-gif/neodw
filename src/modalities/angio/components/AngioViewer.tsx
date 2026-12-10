@@ -20,6 +20,7 @@ interface Props {
 
 export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSession, qcaDispatch, seriesIndex, seriesCount, onPrevSeries, onNextSeries }: Props) {
   const [currentFrame, setCurrentFrame] = useState(0);
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const calibLineStartRef = useRef<Point2D | null>(null);
   const calibLineStartWorldRef = useRef<WorldPoint | null>(null);
   const mousePosRef = useRef<Point2D | null>(null);
@@ -37,7 +38,16 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
     return (engine?.getViewport(viewportId) as cornerstone.Types.IStackViewport) ?? null;
   }, [renderingEngineId, viewportId]);
 
-  const onFrameChange = useCallback((index: number) => setCurrentFrame(index), []);
+  // The frame counter follows the IMAGE_RENDERED event — the only reliable
+  // signal that the requested frame is actually on screen. CineControls no
+  // longer reports optimistic indices, so during slow decodes the counter
+  // cannot run ahead of the image.
+  //
+  // Series switch: reset immediately to 0 so a same-length series never shows
+  // the previous series' frame number before its first render lands.
+  useEffect(() => {
+    setCurrentFrame(0);
+  }, [imageCount, seriesIndex]);
 
   // ── SVG overlay rendering ──
   // Uses cornerstone's own .svg-layer — guarantees zero drift on pan/zoom
@@ -85,9 +95,15 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
 
   // ── Lifecycle: attach event listeners to cornerstone element ──
   useEffect(() => {
-    const vp = getViewport();
-    if (!vp?.element) return;
-    const el = vp.element;
+    // Attach to the element THIS component renders, not vp.element resolved
+    // from the engine. setViewports runs later (loadSeries yields two frames
+    // before calling it), so resolving the viewport at effect time races and
+    // usually finds nothing — which silently detached every listener for the
+    // whole session and froze the frame counter at 1. The DOM node is stable
+    // across setViewports (cornerstone enables the node we pass it), so
+    // listeners attached at mount receive events as soon as rendering starts.
+    const el = shellRef.current;
+    if (!el) return;
 
     // CRITICAL: call redraw SYNCHRONOUSLY in the event handler,
     // not via React state (bump→setState→useEffect is async and too late).
@@ -111,8 +127,12 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
       const rect = el.getBoundingClientRect();
       return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     };
-    // canvasToWorld: NO scaling — cornerstone handles CSS↔buffer internally
+    // canvasToWorld: NO scaling — cornerstone handles CSS↔buffer internally.
+    // Viewport is resolved per call: it may not exist yet when this effect
+    // attaches (setViewports happens after mount).
     const canvasToWorld = (p: Point2D): WorldPoint | null => {
+      const vp = getViewport();
+      if (!vp) return null;
       try { return vp.canvasToWorld([p.x, p.y]) as WorldPoint; }
       catch { return null; }
     };
@@ -123,6 +143,8 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
     type HitResult = { type: 'marker'; which: 'proximal' | 'distal' } | { type: 'contourHandle'; side: 'left' | 'right'; index: number } | null;
 
     const hitTest = (cx: number, cy: number): HitResult => {
+      const vp = getViewport();
+      if (!vp) return null;
       const s = sessionRef.current;
       if (!s) return null;
 
@@ -223,7 +245,8 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
         dispatch({ type: 'SET_DISTAL', point: wp });
         dispatch({ type: 'SET_INTERACTION', mode: 'none' });
         if (session.proximalPoint && session.calibration) {
-          runContourDetection(session.proximalPoint, wp, session.centerlinePoints, session.calibration.mmPerPixel, vp);
+          const vpLive = getViewport();
+          if (vpLive) runContourDetection(session.proximalPoint, wp, session.centerlinePoints, session.calibration.mmPerPixel, vpLive);
         }
         e.preventDefault(); e.stopPropagation();
         return;
@@ -240,7 +263,8 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
       dispatch({ type: 'SET_DISTAL', point: wp });
       dispatch({ type: 'SET_INTERACTION', mode: 'none' });
       if (session.proximalPoint && session.calibration) {
-        runContourDetection(session.proximalPoint, wp, session.centerlinePoints, session.calibration.mmPerPixel, vp);
+        const vpLive = getViewport();
+        if (vpLive) runContourDetection(session.proximalPoint, wp, session.centerlinePoints, session.calibration.mmPerPixel, vpLive);
       }
       e.preventDefault(); e.stopPropagation();
     };
@@ -248,6 +272,8 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
     const onMouseMove = (e: MouseEvent) => {
       const session = sessionRef.current;
       if (!session) return;
+      const vp = getViewport();
+      if (!vp) return;
 
       // Dragging a P/D marker or contour handle
       if (dragRef.current.which || dragRef.current.contourHandle) {
@@ -357,6 +383,8 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
     const onContextMenu = (e: MouseEvent) => {
       const session = sessionRef.current;
       if (!session?.contour || session.interactionMode !== 'none') return;
+      const vp = getViewport();
+      if (!vp) return;
 
       const pt = eventToCanvas(e);
       // Find nearest border point (left or right) to the click
@@ -476,14 +504,21 @@ export function AngioViewer({ renderingEngineId, viewportId, imageCount, qcaSess
   return (
     <div className="angio-viewer">
       <div className="angio-viewport-shell">
-        <div id="viewport-angio" className="viewport-canvas" />
+        <div id="viewport-angio" ref={shellRef} className="viewport-canvas" />
+        {/* On-image frame indicator, workstation style. Lives inside the shell
+            (not the Cornerstone element) so pan/zoom can never move it, and
+            stays visible even when the cine control row wraps or overflows. */}
+        {imageCount > 0 && (
+          <div className="angio-frame-overlay" aria-hidden="true">
+            Kare {Math.min(currentFrame, imageCount - 1) + 1} / {imageCount}
+          </div>
+        )}
       </div>
       <CineControls
         renderingEngineId={renderingEngineId}
         viewportId={viewportId}
         imageCount={imageCount}
         currentIndex={currentFrame}
-        onFrameChange={onFrameChange}
         seriesIndex={seriesIndex}
         seriesCount={seriesCount}
         onPrevSeries={onPrevSeries}

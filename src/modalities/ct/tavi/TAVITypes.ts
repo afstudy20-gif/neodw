@@ -115,12 +115,27 @@ export interface TAVISinusDiameterResult {
   heightMm?: number;
 }
 
+/**
+ * ROI calcium metrics computed on the (typically contrast-enhanced) planning
+ * CT. Two independent numbers, driven by two different thresholds:
+ *
+ * - `hyperdenseAreaMm2` / `fractionAboveThreshold` use the user-adjustable
+ *   `thresholdHU` (dense-area check for contrast-enhanced images).
+ * - `researchCalciumScore2D` uses the fixed `scoreThresholdHU` (130 HU) band
+ *   weighting. It is a RESEARCH pixel metric, NOT a standard Agatston score:
+ *   Agatston requires non-contrast CT, 3 mm slices, per-lesion maximum-HU
+ *   weighting and a minimum lesion area. Do not report it as "Agatston".
+ */
 export interface TAVICalciumResult {
+  /** User-adjustable dense-area threshold (HU); affects hyperdense metrics only. */
   thresholdHU: number;
   totalAreaMm2: number;
   hyperdenseAreaMm2: number;
   fractionAboveThreshold: number;
-  agatstonScore2D: number;
+  /** Research 2D weighted-area calcium burden (see interface doc). */
+  researchCalciumScore2D: number;
+  /** Fixed lower band bound (HU) used by researchCalciumScore2D. */
+  scoreThresholdHU: number;
   totalSamples: number;
   samplesAboveThreshold: number;
 }

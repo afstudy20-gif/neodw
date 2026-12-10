@@ -131,23 +131,25 @@ export default function AngioApp({ onBack, initialFiles }: AngioAppProps = {}) {
     };
   }, []);
 
-  // Sync current frame from viewport
+  // Sync current frame from viewport.
+  // Attach to the viewport DOM node directly: engine.setViewports runs after
+  // loadSeries's double-rAF yield, so resolving vp.element at effect time
+  // races and usually finds nothing (the listener never attached and the
+  // frame readout stayed frozen). The node is stable across setViewports.
   useEffect(() => {
-    const engine = renderingEngineRef.current;
-    if (!engine || !activeSeries) return;
-
-    const vp = engine.getViewport(VIEWPORT_ID);
-    if (!vp?.element) return;
+    if (!activeSeries) return;
+    const el = document.getElementById('viewport-angio');
+    if (!el) return;
 
     const handleRendered = () => {
-      const svp = engine.getViewport(VIEWPORT_ID) as cornerstone.Types.IStackViewport | undefined;
+      const svp = renderingEngineRef.current?.getViewport(VIEWPORT_ID) as cornerstone.Types.IStackViewport | undefined;
       if (svp && 'getCurrentImageIdIndex' in svp) {
         setCurrentFrame(svp.getCurrentImageIdIndex());
       }
     };
 
-    vp.element.addEventListener(cornerstone.Enums.Events.IMAGE_RENDERED, handleRendered);
-    return () => vp.element.removeEventListener(cornerstone.Enums.Events.IMAGE_RENDERED, handleRendered);
+    el.addEventListener(cornerstone.Enums.Events.IMAGE_RENDERED, handleRendered);
+    return () => el.removeEventListener(cornerstone.Enums.Events.IMAGE_RENDERED, handleRendered);
   }, [activeSeries]);
 
   async function handleFilesLoaded(files: File[]) {

@@ -5,15 +5,17 @@ interface Props {
   renderingEngineId: string;
   viewportId: string;
   imageCount: number;
+  // Source of truth is the IMAGE_RENDERED event (the frame actually on
+  // screen), never an optimistic index from the click handler — during slow
+  // decodes an optimistic counter would run ahead of the image.
   currentIndex: number;
-  onFrameChange: (index: number) => void;
   seriesIndex?: number;
   seriesCount?: number;
   onPrevSeries?: () => void;
   onNextSeries?: () => void;
 }
 
-export function CineControls({ renderingEngineId, viewportId, imageCount, currentIndex, onFrameChange, seriesIndex, seriesCount, onPrevSeries, onNextSeries }: Props) {
+export function CineControls({ renderingEngineId, viewportId, imageCount, currentIndex, seriesIndex, seriesCount, onPrevSeries, onNextSeries }: Props) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [fps, setFps] = useState(15);
   const [loop, setLoop] = useState(true);
@@ -195,11 +197,13 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
     frameIndexRef.current = currentIndex;
   }, [currentIndex]);
 
-  // When a new series loads (imageCount changes), restart cine from frame 0
-  // if we were already playing so "Next Series" / "Prev Series" auto-advance smoothly.
+  // When a new series loads (imageCount or the series position changes),
+  // restart cine bookkeeping from frame 0 so "Next Series" / "Prev Series"
+  // auto-advance smoothly and stale frame refs can never step into a series
+  // with the same frame count as the previous one.
   useEffect(() => {
     frameIndexRef.current = 0;
-  }, [imageCount]);
+  }, [imageCount, seriesIndex]);
 
   // Global pause signal — emitted by SeriesPanel before starting a video/DICOM
   // export so our cine RAF loop doesn't fight the recorder.
@@ -227,7 +231,13 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
     };
   }, [renderingEngineId, viewportId, imageCount]);
 
+  // Request a frame switch. The counter is deliberately NOT updated here:
+  // setImageIdIndex decodes asynchronously, and the visible frame number must
+  // only move when the new frame is actually rendered (IMAGE_RENDERED in
+  // AngioViewer). On a failed/slow decode the counter therefore stays honest
+  // instead of showing a frame the user cannot see yet.
   const goToFrame = useCallback((index: number) => {
+    if (imageCount <= 0) return;
     const engine = cornerstone.getRenderingEngine(renderingEngineId);
     if (!engine) return;
 
@@ -235,9 +245,8 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
     if (!viewport) return;
 
     const clampedIndex = Math.max(0, Math.min(imageCount - 1, index));
-    viewport.setImageIdIndex(clampedIndex);
-    onFrameChange(clampedIndex);
-  }, [renderingEngineId, viewportId, imageCount, onFrameChange]);
+    try { viewport.setImageIdIndex(clampedIndex); } catch { /* decode/setup failure — counter stays put */ }
+  }, [renderingEngineId, viewportId, imageCount]);
 
   useEffect(() => {
     if (!isPlaying) {
@@ -275,11 +284,16 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
   // Keyboard shortcuts
   useEffect(() => {
     function handleKeydown(event: KeyboardEvent) {
-      if (
-        event.target instanceof HTMLInputElement ||
-        event.target instanceof HTMLTextAreaElement ||
-        event.target instanceof HTMLSelectElement
-      ) {
+      const target = event.target as HTMLElement | null;
+      const isFormTarget =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable === true;
+      if (isFormTarget) return;
+      // Space on a focused button/slider is that control's own activation key —
+      // don't also toggle cine playback (it would act twice).
+      if (event.key === ' ' && target?.closest('button, a, [role="button"], input, select, textarea')) {
         return;
       }
 
@@ -315,9 +329,11 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
 
     window.addEventListener('keydown', handleKeydown);
     return () => window.removeEventListener('keydown', handleKeydown);
-  }, [goToFrame, imageCount]);
+  }, [goToFrame, imageCount, onPrevSeries, onNextSeries]);
 
   const singleFrame = imageCount <= 1;
+  const atFirstFrame = currentIndex <= 0 || imageCount === 0;
+  const atLastFrame = currentIndex >= imageCount - 1 || imageCount === 0;
 
   return (
     <div className="cine-controls">
@@ -328,15 +344,30 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
             onClick={() => { onPrevSeries(); setIsPlaying(true); }}
             disabled={seriesIndex === 0}
             title="Önceki seri (PageUp) — otomatik oynatır"
+            aria-label="Önceki seri / previous series"
           >
             &#x23EE;
           </button>
         )}
+        {onNextSeries && seriesCount != null && seriesCount > 1 && (
+          <button
+            className="cine-btn cine-series"
+            onClick={() => { onNextSeries(); setIsPlaying(true); }}
+            disabled={seriesIndex === seriesCount - 1}
+            title="Sonraki seri (PageDown) — otomatik oynatır"
+            aria-label="Sonraki seri / next series"
+          >
+            &#x23ED;
+          </button>
+        )}
+        {seriesCount != null && seriesCount > 1 && <span className="cine-separator" aria-hidden="true" />}
+
         <button
           className="cine-btn"
           onClick={() => { setIsPlaying(false); goToFrame(currentIndex - 1); }}
-          disabled={singleFrame}
+          disabled={singleFrame || atFirstFrame}
           title="Önceki frame (Sol ok)"
+          aria-label="Önceki kare / previous frame"
         >
           &#x23F4;
         </button>
@@ -344,32 +375,23 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
           className={`cine-btn cine-play ${isPlaying ? 'active' : ''}`}
           onClick={() => setIsPlaying(!isPlaying)}
           disabled={singleFrame}
-          title={isPlaying ? 'Duraklat (Space)' : 'Başlat (Space)'}
-          aria-label={isPlaying ? 'Pause' : 'Play'}
+          title={isPlaying ? 'Duraklat (Space) / pause' : 'Başlat (Space) / play'}
+          aria-label={isPlaying ? 'Duraklat / pause' : 'Başlat / play'}
         >
           {isPlaying ? '❚❚' : '►'}
         </button>
         <button
           className="cine-btn"
           onClick={() => { setIsPlaying(false); goToFrame(currentIndex + 1); }}
-          disabled={singleFrame}
+          disabled={singleFrame || atLastFrame}
           title="Sonraki frame (Sağ ok)"
+          aria-label="Sonraki kare / next frame"
         >
           &#x23F5;&#xFE0E;
         </button>
-        {onNextSeries && seriesCount != null && seriesCount > 1 && (
-          <button
-            className="cine-btn cine-series"
-            onClick={() => { onNextSeries(); setIsPlaying(true); }}
-            disabled={seriesIndex === seriesCount - 1}
-            title="Sonraki seri (PageDown) — otomatik oynatır"
-          >
-            &#x23ED;
-          </button>
-        )}
 
-        <span className="cine-frame-label">
-          {currentIndex + 1} / {imageCount}
+        <span className="cine-frame-label" role="status" aria-live="polite">
+          {imageCount === 0 ? '0 / 0' : `Kare ${currentIndex + 1} / ${imageCount}`}
         </span>
 
         <div className="cine-fps-group">
@@ -379,6 +401,8 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
               className={`cine-fps-preset ${fps === preset ? 'active' : ''}`}
               onClick={() => setFps(preset)}
               title={`${preset} FPS`}
+              aria-label={`Oynatma hızı ${preset} FPS`}
+              aria-pressed={fps === preset}
             >
               {preset}
             </button>
@@ -391,13 +415,16 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
             value={fps}
             onChange={(e) => setFps(Math.max(1, Math.min(60, Number(e.target.value) || 15)))}
             className="cine-fps-input"
+            aria-label="Oynatma hızı (FPS) / playback speed"
           />
         </div>
 
         <button
           className={`cine-btn cine-loop ${loop ? 'active' : ''}`}
           onClick={() => setLoop(!loop)}
-          title="Döngü aç/kapa"
+          title="Döngü aç/kapa / toggle loop"
+          aria-label="Döngü / loop"
+          aria-pressed={loop}
         >
           &#x1F501;
         </button>
@@ -414,7 +441,7 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
           className="cine-btn"
           onClick={savePNG}
           disabled={!!exporting}
-          title="Frame resim olarak indir (PNG)"
+          title="Frame resim olarak indir (PNG) / save frame as PNG"
           aria-label="Save frame PNG"
         >
           📷
@@ -423,7 +450,7 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
           className="cine-btn"
           onClick={saveVideo}
           disabled={!!exporting || imageCount < 2}
-          title="Seriyi video olarak indir (WebM)"
+          title="Seriyi video olarak indir (WebM) / save series as video"
           aria-label="Save series video"
         >
           {exporting?.startsWith('Recording') ? '⏺' : '🎞'}
@@ -432,7 +459,7 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
           className="cine-btn"
           onClick={saveDicom}
           disabled={!!exporting}
-          title="Seriyi DICOM olarak indir"
+          title="Seriyi DICOM olarak indir / save series as DICOM"
           aria-label="Save series DICOM"
         >
           💾
@@ -446,11 +473,12 @@ export function CineControls({ renderingEngineId, viewportId, imageCount, curren
           className="cine-slider"
           min="0"
           max={imageCount - 1}
-          value={currentIndex}
+          value={Math.min(currentIndex, imageCount - 1)}
           onChange={(e) => {
             setIsPlaying(false);
             goToFrame(Number(e.target.value));
           }}
+          aria-label="Kare konumu / frame position"
         />
       )}
     </div>

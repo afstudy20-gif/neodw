@@ -563,24 +563,33 @@ export class TAVIGeometry {
     };
   }
 
+  /**
+   * Per-pixel calcium metrics for a single ROI. `researchCalciumScore2D` is a
+   * research metric (Agatston-style density bands over a fixed 130 HU floor,
+   * applied per PIXEL on the planning series); it is NOT a standard Agatston
+   * score, which requires non-contrast CT, 3 mm slices, per-LESION maximum-HU
+   * weighting and a minimum lesion area. The user-adjustable `thresholdHU`
+   * only drives the hyperdense-area metrics; the score's 130 HU floor is fixed.
+   */
   static calciumResultForPixelValues(
     pixelValues: Float32Array,
     pixelAreaMm2: number,
     thresholdHU: number
   ): TAVICalciumResult {
+    const RESEARCH_SCORE_FLOOR_HU = 130;
     const totalSamples = pixelValues.length;
     let samplesAbove = 0;
-    let agatstonScore2D = 0;
+    let researchCalciumScore2D = 0;
 
     for (let i = 0; i < totalSamples; i++) {
       const val = pixelValues[i];
       if (val >= thresholdHU) samplesAbove++;
-      if (val >= 130) {
+      if (val >= RESEARCH_SCORE_FLOOR_HU) {
         let densityFactor = 1;
         if (val >= 400) densityFactor = 4;
         else if (val >= 300) densityFactor = 3;
         else if (val >= 200) densityFactor = 2;
-        agatstonScore2D += pixelAreaMm2 * densityFactor;
+        researchCalciumScore2D += pixelAreaMm2 * densityFactor;
       }
     }
 
@@ -591,7 +600,8 @@ export class TAVIGeometry {
       samplesAboveThreshold: samplesAbove,
       hyperdenseAreaMm2: samplesAbove * pixelAreaMm2,
       fractionAboveThreshold: totalSamples > 0 ? samplesAbove / totalSamples : 0,
-      agatstonScore2D,
+      researchCalciumScore2D,
+      scoreThresholdHU: RESEARCH_SCORE_FLOOR_HU,
     };
   }
 

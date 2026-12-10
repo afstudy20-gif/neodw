@@ -413,7 +413,9 @@ textarea {
      chain collapses to 0 before Cornerstone can resize its canvas,
      which parks the viewport at the default 300x150 and renders the
      image off-screen. A 480 px floor keeps a visible canvas in all
-     reported layouts without stopping the element from growing. */
+     reported layouts without stopping the element from growing.
+     Short windows relax the floor via the media query below so the
+     cine control row is never pushed out of the clipped column. */
   min-height: 480px;
   position: relative;
   border-radius: 20px;
@@ -421,6 +423,15 @@ textarea {
   border: 1px solid var(--line);
   background: #000;
   box-shadow: var(--shadow);
+}
+
+/* Keep the frame controls on screen when the window is short: without this
+   the fixed 480 px viewport floor overflows the column and the clipped
+   flexbox silently hides the control row (the "counter disappeared" report). */
+@media (max-height: 860px) {
+  .angio-viewport-shell {
+    min-height: 340px;
+  }
 }
 
 .viewport-canvas {
@@ -432,6 +443,28 @@ textarea {
   position: relative;
 }
 
+/* On-image frame indicator. Never intercepts mouse events (the viewer's
+   mousedown/dblclick/contextmenu handlers run capture-phase on the same
+   region) and stays legible over bright fluoro frames via the dark plate. */
+.angio-frame-overlay {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  z-index: 5;
+  pointer-events: none;
+  color: #e8f1ff;
+  background: rgba(4, 10, 20, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-family: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(2px);
+}
+
 /* ── Cine Controls ── */
 
 .cine-controls {
@@ -439,6 +472,9 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* The control row must never be the flex item that gets squeezed away —
+     a shrinking viewport eats the viewport shell's slack first. */
+  flex-shrink: 0;
 }
 
 .cine-row {

@@ -29,7 +29,7 @@ import { AnnulusMeasurementOverlay } from '../tavi/AnnulusMeasurementOverlay';
 import { CoronaryHeightView } from './CoronaryHeightView';
 import { ValveVisualization3D } from './ValveVisualization3D';
 import { ValveDeploy3D, type MeshLayer } from './ValveDeploy3D';
-import { frameProfileFor, positionFrame, buildFrameMesh, buildAnnulusDiscMesh, surgicalFrameProfile } from '../tavi/ValveFrameGeometry';
+import { frameProfileFor, positionFrame, implantDepthForRatio, projectedRingHeightRangeMm, buildFrameMesh, buildAnnulusDiscMesh, surgicalFrameProfile } from '../tavi/ValveFrameGeometry';
 import { computeDeploymentResult, type DeploymentResult } from '../tavi/ValveDeployment';
 import { useAorticRootSurface } from '../tavi/useAorticRootSurface';
 import { SURGICAL_BIOPROSTHESES, resolveSurgicalBioprosthesis } from '../tavi/VivProsthesisDatabase';
@@ -133,10 +133,18 @@ function resampleClosedContourByCount(points: TAVIVector3D[], targetCount: numbe
   return resampled;
 }
 
-function riskBadge(level: 'low' | 'moderate' | 'high'): string {
+function riskBadge(level: 'low' | 'moderate' | 'high' | 'unknown'): string {
   if (level === 'high') return '🔴';
   if (level === 'moderate') return '🟡';
+  if (level === 'unknown') return '⚪';
   return '🟢';
+}
+
+/** Geometric rim–ostium relation → display color/badge (NOT a risk verdict). */
+function rimRelationDisplay(relation: import('../tavi/ValveDeployment').CoronaryRimRelation): { color: string; badge: string; label: string } {
+  if (relation === 'rim-at-or-above-ostium') return { color: '#f85149', badge: '▲', label: 'rim at/above ostium' };
+  if (relation === 'rim-near-ostium') return { color: '#d29922', badge: '≈', label: 'rim within 3 mm' };
+  return { color: '#3fb950', badge: '▼', label: 'rim below ostium' };
 }
 
 // ── Reusable subcomponents (hoisted OUTSIDE the parent render) ──
@@ -147,6 +155,8 @@ function riskBadge(level: 'low' | 'moderate' | 'high'): string {
 // destroying the DOM nodes for every button, which collapsed focus to <body>
 // and scrolled the panel to the top on every Confirm / Place click. Hoisting
 // them gives each a stable identity across renders so React keeps the DOM.
+
+const CUSP_HINGE_LABEL: Record<'lcc' | 'ncc' | 'rcc', string> = { lcc: 'LCH', ncc: 'NCH', rcc: 'RCH' };
 
 const PlaceRow = ({ label, captured, onPlace, onConfirm, onUndo }: {
   label: string;
@@ -217,9 +227,18 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
   const [activeTab, setActiveTab] = useState<'capture' | 'report'>('capture');
   const [activeSubtitle, setActiveSubtitle] = useState<TAVISubtitle>('valve');
   // Deployment ratio lives on the session so the value survives resets and
-  // feeds the report/simulation. Local setter mirrors onto session + triggers re-render.
+  // feeds the report/simulation. The ratio is a PRESET: picking one computes
+  // the implant depth for the selected frame; the depth alone positions the
+  // frame (no second shift), so preset and manual entry agree.
   const setDeploymentRatio = useCallback((ratio: '80/20' | '90/10') => {
     session.deploymentRatio = ratio;
+    const sel = session.selectedValve
+      ? resolveSelectedValve(session.selectedValve.familyName, session.selectedValve.sizeMm)
+      : null;
+    if (sel) {
+      const profile = frameProfileFor(sel.family.name, sel.family.type === 'self-expanding', sel.size.size);
+      session.implantDepthMm = implantDepthForRatio(profile, ratio);
+    }
     session.recompute();
     setRefresh((p) => p + 1);
   }, [session]);
@@ -260,6 +279,10 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
   // Two-step cusp capture: 'idle' → user clicks Place → 'placed' → user clicks Confirm → saves
   const [cuspPlaced, setCuspPlaced] = useState(false);
   const [activeCuspUpdate, setActiveCuspUpdate] = useState<'lcc' | 'ncc' | 'rcc' | null>(null);
+  // Unconfirmed Probe click (LCH/RCH/LCO/RCO/...). Cornerstone draws a Probe only on the
+  // plane it was placed on, so mirror it as a provisional marker on every MPR viewport.
+  const [pendingProbePoint, setPendingProbePoint] = useState<TAVIVector3D | null>(null);
+  const [pendingProbeLabel, setPendingProbeLabel] = useState<string | null>(null);
 
   // Save controller state before cusp definition so we can restore on reset
   const preCuspStateRef = useRef<{ axisPoint: TAVIVector3D; axisDirection: TAVIVector3D; rotationAngle: number; tiltAngle: number } | null>(null);
@@ -419,6 +442,22 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     }
   }, [renderingEngineId]);
 
+  // Track the latest Probe so an unconfirmed click shows on all planes, not just its own.
+  useEffect(() => {
+    const { Events } = cornerstoneTools.Enums;
+    const eventNames = [Events.ANNOTATION_ADDED, Events.ANNOTATION_COMPLETED, Events.ANNOTATION_MODIFIED, Events.ANNOTATION_REMOVED];
+    const syncPendingProbe = () => {
+      const probes = collectProbeAnnotations();
+      const p = probes[probes.length - 1]?.data?.handles?.points?.[0];
+      setPendingProbePoint(p ? { x: p[0], y: p[1], z: p[2] } : null);
+    };
+    for (const name of eventNames) cornerstone.eventTarget.addEventListener(name, syncPendingProbe);
+    syncPendingProbe();
+    return () => {
+      for (const name of eventNames) cornerstone.eventTarget.removeEventListener(name, syncPendingProbe);
+    };
+  }, [collectProbeAnnotations]);
+
   const trimProbeAnnotations = useCallback((maxCount: number) => {
     const probes = collectProbeAnnotations();
     const removeCount = Math.max(0, probes.length - maxCount);
@@ -434,8 +473,9 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     return probes.slice(removeCount);
   }, [collectProbeAnnotations, renderingEngineId]);
 
-  const startSingleProbePlacement = useCallback(() => {
+  const startSingleProbePlacement = useCallback((label?: unknown) => {
     clearProbeAnnotations();
+    setPendingProbeLabel(typeof label === 'string' ? label : null);
     setActiveCuspUpdate(null);
     setNcMarkingActive(false);
     setActiveSinusWidthLabel(null);
@@ -542,6 +582,9 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     // Annulus centroid
     if (session.annulusPlaneCentroid) markers.push({ point: session.annulusPlaneCentroid, label: '', color: 'rgba(88,166,255,0.5)' });
 
+    // Unconfirmed probe click, mirrored on every plane until Confirm
+    if (pendingProbePoint) markers.push({ point: pendingProbePoint, label: pendingProbeLabel ? `${pendingProbeLabel}?` : '?', color: '#ffd33d' });
+
     // If double-oblique controller is active, use its marker system
     if (controllerRef.current) {
       controllerRef.current.setMarkerPoints(markers);
@@ -642,7 +685,7 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
       }
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, activeSubtitle, activeTab, viewportMode, refresh]);
+  }, [session, activeSubtitle, activeTab, viewportMode, refresh, pendingProbePoint, pendingProbeLabel]);
 
   // ── structured Axis Detection ──
 
@@ -1293,6 +1336,7 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     setActiveSinusWidthLabel(null);
     setSinusWidthProbeCount(0);
     setSinusWidthMessage(`Click the corrected ${cusp.toUpperCase()} point on the image.`);
+    setPendingProbeLabel(CUSP_HINGE_LABEL[cusp]);
     setActiveCuspUpdate(cusp);
     enableProbeTool();
   }, [clearProbeAnnotations]);
@@ -2010,14 +2054,15 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     ? resolveSelectedValve(session.selectedValve.familyName, session.selectedValve.sizeMm)
     : null;
 
-  // Pacemaker risk score — device-type aware once a prosthesis is selected.
-  // Previously this was hardcoded `isSelfExpanding: false`, which understated
-  // risk for self-expanding valves (Evolut / Navitor / ACURATE). Now it reflects
-  // the actual selected platform and the live implant depth from the simulation.
+  // Pacemaker risk score; rule-based composite. Device type is passed as
+  // null (unknown) when no prosthesis is selected, and ECG/RBBB status is not
+  // yet captured in the session, so both surface in `missingInputs` rather
+  // than being scored as favorable.
   const pmRisk = computePacemakerRiskScore({
     membranousSeptumLengthMm: session.membranousSeptumLengthMm,
-    implantDepthMm: session.implantDepthMm,
-    isSelfExpanding: selectedValveEntry?.family.type === 'self-expanding',
+    implantDepthMm: selectedValveEntry ? session.implantDepthMm : null,
+    isSelfExpanding: selectedValveEntry ? selectedValveEntry.family.type === 'self-expanding' : null,
+    hasPreExistingRBBB: null,
   });
 
   // On-demand 3D aortic-root surface (built in the AS.AORT subtab from the
@@ -2043,7 +2088,7 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
       selectedValveEntry.family.type === 'self-expanding',
       selectedValveEntry.size.size,
     );
-    const rings = positionFrame(profile, session.implantDepthMm, session.deploymentRatio);
+    const rings = positionFrame(profile, session.implantDepthMm);
     const frameMesh = buildFrameMesh(rings, { origin, axis, localX: lx, localY: ly }, 36);
     const annulusMesh = buildAnnulusDiscMesh(session.annulusSnapshot?.worldPoints ?? []);
 
@@ -2076,7 +2121,18 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
           minimumDiameterMm: annulusGeom.minimumDiameterMm,
           maximumDiameterMm: annulusGeom.maximumDiameterMm,
         },
-        frameOutflowHeightMm: rings[rings.length - 1].heightAboveAnnulusMm,
+        // Project the outflow ring onto the annulus plane so the frame rim and
+        // the ostium heights (measured against that plane) share one reference.
+        frameOutflow: (() => {
+          const outflowRing = rings[rings.length - 1];
+          const range = projectedRingHeightRangeMm(
+            outflowRing.heightAboveAnnulusMm,
+            outflowRing.radiusMm,
+            axis,
+            session.annulusPlaneNormal!,
+          );
+          return { centerHeightMm: range.centerMm, minRimHeightMm: range.minMm, maxRimHeightMm: range.maxMm };
+        })(),
         coronaryHeights: { left: session.leftCoronaryHeightMm, right: session.rightCoronaryHeightMm },
         calciumGrades: { annulus: session.annulusCalcificationGrade, cusp: session.cuspCalcificationGrade },
       });
@@ -2202,12 +2258,19 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     // Valve sizing
     if (valveRecs.length > 0) {
       lines.push('── VALVE SIZING ──');
+      lines.push('  Sizing tables from manufacturer literature; NOT verified against current region-specific IFU. Research use only.');
       for (const rec of valveRecs) {
+        const prov = rec.family.provenance;
+        const provStr = `IFU ${prov.verification}${prov.lastCheckedDate ? ` (checked ${prov.lastCheckedDate})` : ''}`;
         if (rec.primarySize) {
-          lines.push(`  ${rec.family.name} (${rec.family.manufacturer}): ${rec.primarySize.size}mm [${rec.fitStatus}]`);
+          const confStr = rec.sizingConfidence === 'ifu-verified' ? '' : ' [EXPERIMENTAL — IFU unverified]';
+          lines.push(`  ${rec.family.name} (${rec.family.manufacturer}): ${rec.primarySize.size}mm [${rec.fitStatus}]${confStr}; ${provStr}`);
           if (rec.alternativeSize) {
-            lines.push(`    Alternative: ${rec.alternativeSize.size}mm`);
+            lines.push(`    Alternative (boundary fit): ${rec.alternativeSize.size}mm`);
           }
+          if (rec.sizingWarning) lines.push(`    ⚠ ${rec.sizingWarning}`);
+        } else {
+          lines.push(`  ${rec.family.name} (${rec.family.manufacturer}): no size recommended [${rec.fitStatus}]${rec.exclusionReason ? `; ${rec.exclusionReason}` : ''}`);
         }
       }
       lines.push('');
@@ -2241,8 +2304,10 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     // Risk
     lines.push('── RISK ASSESSMENT ──');
     lines.push(`  Coronary Obstruction: ${risks.coronaryObstructionRisk.toUpperCase()} — ${risks.coronaryObstructionNote}`);
+    lines.push(`    Per side; LCO: ${risks.leftCoronaryObstructionRisk.toUpperCase()} | RCO: ${risks.rightCoronaryObstructionRisk.toUpperCase()}`);
     lines.push(`  Conduction:           ${risks.conductionDisturbanceRisk.toUpperCase()} — ${risks.conductionDisturbanceNote}`);
     lines.push(`  Annular Rupture:      ${risks.annularRuptureRisk.toUpperCase()} — ${risks.annularRuptureNote}`);
+    lines.push('  UNKNOWN = structure not measured; not assessed, not assumed normal.');
     lines.push('');
 
     // Calcium
@@ -2250,14 +2315,15 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
     lines.push(`  Cusp Grades — LCC: ${session.cuspCalcificationGradeLCC} | RCC: ${session.cuspCalcificationGradeRCC} | NCC: ${session.cuspCalcificationGradeNCC}`);
     lines.push(`  Annulus Grade: ${session.annulusCalcificationGrade}`);
     lines.push(`  Threshold: ${session.calciumThresholdHU} HU`);
+    lines.push('  Ca burden 2D = research pixel metric (fixed 130 HU bands, contrast-enhanced ROI); NOT a standard Agatston score.');
     if (session.annulusCalcium) {
-      lines.push(`  Annulus Agatston 2D: ${fmt(session.annulusCalcium.agatstonScore2D, 0)}`);
-      lines.push(`  Annulus Hyperdense Area: ${fmt(session.annulusCalcium.hyperdenseAreaMm2)} mm²`);
+      lines.push(`  Annulus Ca burden 2D (research): ${fmt(session.annulusCalcium.researchCalciumScore2D, 0)}`);
+      lines.push(`  Annulus Hyperdense Area (>${session.calciumThresholdHU} HU): ${fmt(session.annulusCalcium.hyperdenseAreaMm2)} mm²`);
     }
-    if (session.cuspCalciumLCC) lines.push(`  LCC Agatston 2D: ${fmt(session.cuspCalciumLCC.agatstonScore2D, 0)}`);
-    if (session.cuspCalciumRCC) lines.push(`  RCC Agatston 2D: ${fmt(session.cuspCalciumRCC.agatstonScore2D, 0)}`);
-    if (session.cuspCalciumNCC) lines.push(`  NCC Agatston 2D: ${fmt(session.cuspCalciumNCC.agatstonScore2D, 0)}`);
-    if (session.lvotCalcium) lines.push(`  LVOT Agatston 2D: ${fmt(session.lvotCalcium.agatstonScore2D, 0)} | Dense ${fmt(session.lvotCalcium.fractionAboveThreshold * 100, 1)}%`);
+    if (session.cuspCalciumLCC) lines.push(`  LCC Ca burden 2D (research): ${fmt(session.cuspCalciumLCC.researchCalciumScore2D, 0)}`);
+    if (session.cuspCalciumRCC) lines.push(`  RCC Ca burden 2D (research): ${fmt(session.cuspCalciumRCC.researchCalciumScore2D, 0)}`);
+    if (session.cuspCalciumNCC) lines.push(`  NCC Ca burden 2D (research): ${fmt(session.cuspCalciumNCC.researchCalciumScore2D, 0)}`);
+    if (session.lvotCalcium) lines.push(`  LVOT Ca burden 2D (research): ${fmt(session.lvotCalcium.researchCalciumScore2D, 0)} | Dense ${fmt(session.lvotCalcium.fractionAboveThreshold * 100, 1)}%`);
     lines.push('');
 
     if (session.notes) {
@@ -2356,8 +2422,10 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
       title: 'Risk Assessment',
       rows: [
         { label: 'Coronary Obstruction', value: `${risks.coronaryObstructionRisk.toUpperCase()} — ${risks.coronaryObstructionNote}` },
+        { label: 'Per side', value: `LCO ${risks.leftCoronaryObstructionRisk.toUpperCase()} | RCO ${risks.rightCoronaryObstructionRisk.toUpperCase()}` },
         { label: 'Conduction Disturbance', value: `${risks.conductionDisturbanceRisk.toUpperCase()} — ${risks.conductionDisturbanceNote}` },
         { label: 'Annular Rupture', value: `${risks.annularRuptureRisk.toUpperCase()} — ${risks.annularRuptureNote}` },
+        { label: 'Note', value: 'UNKNOWN = structure not measured; not assessed, not assumed normal.' },
       ],
     });
 
@@ -2372,10 +2440,15 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
           { label: 'Cover Index', value: fmt(dep.coverIndexPct), unit: '%' },
           { label: `Oversizing (${dep.oversizingMetric})`, value: fmt(dep.oversizingPct, 0), unit: '%' },
           ...dep.coronary.map((c) => ({
-            label: `${c.side === 'left' ? 'LCO' : 'RCO'} Clearance`,
-            value: `${fmt(c.clearanceMm)} mm — ${c.risk.toUpperCase()}`,
+            label: `${c.side === 'left' ? 'LCO' : 'RCO'} Rim Δh`,
+            value: `${fmt(c.clearanceMm)} mm; ${rimRelationDisplay(c.relation).label} (geometric only)`,
           })),
-          { label: 'PVL Risk', value: `${dep.pvl.score}/100 — ${dep.pvl.band.toUpperCase()}` },
+          ...dep.unmeasuredCoronarySides.map((side) => ({
+            label: `${side === 'left' ? 'LCO' : 'RCO'} Rim Δh`,
+            value: 'not assessable; ostium height not measured',
+          })),
+          { label: 'Note', value: 'Rim Δh is a height difference only; not a clinical obstruction-risk classification (no VTC / cusp / leaflet-calcium input).' },
+          { label: 'PVL Indicator', value: `${dep.pvl.score}/100; ${dep.pvl.band.toUpperCase()} (rule-based, not outcome-validated)` },
           ...dep.pvl.factors.map((f) => ({ label: '·', value: f })),
         ],
       });
@@ -2388,16 +2461,17 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
         { label: 'RCC Grade', value: String(session.cuspCalcificationGradeRCC) },
         { label: 'NCC Grade', value: String(session.cuspCalcificationGradeNCC) },
         { label: 'Annulus Grade', value: String(session.annulusCalcificationGrade) },
-        { label: 'Threshold', value: String(session.calciumThresholdHU), unit: 'HU' },
+        { label: 'Dense-area Threshold', value: String(session.calciumThresholdHU), unit: 'HU' },
+        { label: 'Note', value: 'Ca burden 2D = research pixel metric (fixed 130 HU bands, contrast-enhanced ROI). NOT a standard Agatston score.' },
         ...(session.annulusCalcium ? [
-          { label: 'Annulus Agatston 2D', value: fmt(session.annulusCalcium.agatstonScore2D, 0) },
+          { label: 'Annulus Ca Burden 2D (research)', value: fmt(session.annulusCalcium.researchCalciumScore2D, 0) },
           { label: 'Annulus Hyperdense Area', value: fmt(session.annulusCalcium.hyperdenseAreaMm2), unit: 'mm²' },
         ] : []),
-        ...(session.cuspCalciumLCC ? [{ label: 'LCC Agatston 2D', value: fmt(session.cuspCalciumLCC.agatstonScore2D, 0) }] : []),
-        ...(session.cuspCalciumRCC ? [{ label: 'RCC Agatston 2D', value: fmt(session.cuspCalciumRCC.agatstonScore2D, 0) }] : []),
-        ...(session.cuspCalciumNCC ? [{ label: 'NCC Agatston 2D', value: fmt(session.cuspCalciumNCC.agatstonScore2D, 0) }] : []),
+        ...(session.cuspCalciumLCC ? [{ label: 'LCC Ca Burden 2D (research)', value: fmt(session.cuspCalciumLCC.researchCalciumScore2D, 0) }] : []),
+        ...(session.cuspCalciumRCC ? [{ label: 'RCC Ca Burden 2D (research)', value: fmt(session.cuspCalciumRCC.researchCalciumScore2D, 0) }] : []),
+        ...(session.cuspCalciumNCC ? [{ label: 'NCC Ca Burden 2D (research)', value: fmt(session.cuspCalciumNCC.researchCalciumScore2D, 0) }] : []),
         ...(session.lvotCalcium ? [
-          { label: 'LVOT Agatston 2D', value: fmt(session.lvotCalcium.agatstonScore2D, 0) },
+          { label: 'LVOT Ca Burden 2D (research)', value: fmt(session.lvotCalcium.researchCalciumScore2D, 0) },
           { label: 'LVOT Ca Fraction', value: fmt(session.lvotCalcium.fractionAboveThreshold * 100, 0), unit: '%' },
         ] : []),
       ],
@@ -2892,14 +2966,14 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                 const bp = session.viv.surgicalName ? resolveSurgicalBioprosthesis(session.viv.surgicalName) : null;
                 if (bp && session.viv.surgicalLabelMm != null) {
                   const sProfile = surgicalFrameProfile(bp.frameProfile, session.viv.surgicalLabelMm, session.viv.innerDiameterMm, bp.frameHeightMm);
-                  const sRings = positionFrame(sProfile, 0, '80/20');
+                  const sRings = positionFrame(sProfile, 0);
                   layers.push({ mesh: buildFrameMesh(sRings, { origin, axis, localX: lx, localY: ly }, 36), color: [0.75, 0.7, 0.65], alpha: 0.4 });
                 }
                 // TAVI inner frame (the new valve inside)
                 const taviEntry = resolveSelectedValve(session.viv.selectedTavi.familyName, session.viv.selectedTavi.sizeMm);
                 if (taviEntry) {
                   const tProfile = frameProfileFor(taviEntry.family.name, taviEntry.family.type === 'self-expanding', taviEntry.size.size);
-                  const tRings = positionFrame(tProfile, session.implantDepthMm, session.deploymentRatio);
+                  const tRings = positionFrame(tProfile, session.implantDepthMm);
                   layers.push({ mesh: buildFrameMesh(tRings, { origin, axis, localX: lx, localY: ly }, 36), color: [0.38, 0.78, 1.0], alpha: 0.92 });
                 }
                 return layers;
@@ -3107,11 +3181,11 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                             Snap to anatomy (lumen centroid / cusp nadir)
                           </label>
                           <PlaceRow label="LCO" captured={!!session.leftOstiumSnapshot}
-                            onPlace={startSingleProbePlacement}
+                            onPlace={() => startSingleProbePlacement('LCO')}
                             onConfirm={() => captureCoronaryPoint('left')}
                             onUndo={() => { session.leftOstiumSnapshot = undefined; session.recompute(); startSingleProbePlacement(); forceUpdate(); }} />
                           <PlaceRow label="RCO" captured={!!session.rightOstiumSnapshot}
-                            onPlace={startSingleProbePlacement}
+                            onPlace={() => startSingleProbePlacement('RCO')}
                             onConfirm={() => captureCoronaryPoint('right')}
                             onUndo={() => { session.rightOstiumSnapshot = undefined; session.recompute(); startSingleProbePlacement(); forceUpdate(); }} />
                           {livePerp != null && (
@@ -3122,13 +3196,13 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                         {/* ── 4. Cusp Hinge Points ── */}
                         <Section num="4" title="Cusp Hinge Points">
                           <PlaceRow label="LCH" captured={!!cuspPoints.lcc}
-                            onPlace={() => cuspPoints.lcc ? startCuspUpdate('lcc') : startSingleProbePlacement()}
+                            onPlace={() => cuspPoints.lcc ? startCuspUpdate('lcc') : startSingleProbePlacement('LCH')}
                             onConfirm={() => captureCuspFromMPR('lcc')}
-                            onUndo={() => { setCuspPoints(p => ({ ...p, lcc: undefined })); session.cuspLCC = undefined; session.recompute(); startSingleProbePlacement(); forceUpdate(); }} />
+                            onUndo={() => { setCuspPoints(p => ({ ...p, lcc: undefined })); session.cuspLCC = undefined; session.recompute(); startSingleProbePlacement('LCH'); forceUpdate(); }} />
                           <PlaceRow label="RCH" captured={!!cuspPoints.rcc}
-                            onPlace={() => cuspPoints.rcc ? startCuspUpdate('rcc') : startSingleProbePlacement()}
+                            onPlace={() => cuspPoints.rcc ? startCuspUpdate('rcc') : startSingleProbePlacement('RCH')}
                             onConfirm={() => captureCuspFromMPR('rcc')}
-                            onUndo={() => { setCuspPoints(p => ({ ...p, rcc: undefined })); session.cuspRCC = undefined; session.recompute(); startSingleProbePlacement(); forceUpdate(); }} />
+                            onUndo={() => { setCuspPoints(p => ({ ...p, rcc: undefined })); session.cuspRCC = undefined; session.recompute(); startSingleProbePlacement('RCH'); forceUpdate(); }} />
 
                           {/* NCH — estimate first (3mensio places all 3 nadirs, but the
                               non-coronary one is hard to find on MPR; estimate from LCH+RCH
@@ -4138,17 +4212,17 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                 </div>
                 {session.annulusCalcium && (
                   <>
-                    <Row label="Annulus Agatston 2D" value={fmt(session.annulusCalcium.agatstonScore2D, 0)} />
+                    <Row label="Annulus Ca burden 2D (research, non-Agatston)" value={fmt(session.annulusCalcium.researchCalciumScore2D, 0)} />
                     <Row label="Annulus Hyperdense Area" value={`${fmt(session.annulusCalcium.hyperdenseAreaMm2)} mm²`} />
                     <Row label="Annulus Ca Fraction" value={`${fmt(session.annulusCalcium.fractionAboveThreshold * 100, 0)}%`} />
                   </>
                 )}
-                {session.cuspCalciumLCC && <Row label="LCC Agatston 2D" value={fmt(session.cuspCalciumLCC.agatstonScore2D, 0)} />}
-                {session.cuspCalciumRCC && <Row label="RCC Agatston 2D" value={fmt(session.cuspCalciumRCC.agatstonScore2D, 0)} />}
-                {session.cuspCalciumNCC && <Row label="NCC Agatston 2D" value={fmt(session.cuspCalciumNCC.agatstonScore2D, 0)} />}
+                {session.cuspCalciumLCC && <Row label="LCC Ca burden 2D (research)" value={fmt(session.cuspCalciumLCC.researchCalciumScore2D, 0)} />}
+                {session.cuspCalciumRCC && <Row label="RCC Ca burden 2D (research)" value={fmt(session.cuspCalciumRCC.researchCalciumScore2D, 0)} />}
+                {session.cuspCalciumNCC && <Row label="NCC Ca burden 2D (research)" value={fmt(session.cuspCalciumNCC.researchCalciumScore2D, 0)} />}
                 {session.lvotCalcium && (
                   <>
-                    <Row label="LVOT Agatston 2D" value={fmt(session.lvotCalcium.agatstonScore2D, 0)} />
+                    <Row label="LVOT Ca burden 2D (research)" value={fmt(session.lvotCalcium.researchCalciumScore2D, 0)} />
                     <Row label="LVOT Ca Fraction" value={`${fmt(session.lvotCalcium.fractionAboveThreshold * 100, 0)}%`} />
                   </>
                 )}
@@ -4237,14 +4311,29 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                           {rec.family.type === 'balloon-expandable' ? 'BE' : 'SE'}
                         </span>
                       </div>
+                      <div style={{ fontSize: '0.62rem', color: rec.family.provenance.verification === 'verified' ? '#3fb950' : '#d29922', padding: '2px 0' }}>
+                        IFU {rec.family.provenance.verification}
+                        {rec.family.provenance.ifuVersion ? ` · ${rec.family.provenance.ifuVersion}` : ''}
+                        {rec.family.provenance.lastCheckedDate ? ` · checked ${rec.family.provenance.lastCheckedDate}` : ' · never checked'}
+                        {` · ${rec.family.provenance.region}`}
+                      </div>
+                      {!rec.primarySize && (
+                        <div style={{ fontSize: '0.7rem', color: rec.fitStatus.startsWith('excluded') ? '#8b949e' : '#f85149', padding: '2px 0', lineHeight: 1.3 }}>
+                          {rec.fitStatus.startsWith('excluded') ? '⊘' : '⚠'} No size recommended [{rec.fitStatus}]{rec.exclusionReason ? `; ${rec.exclusionReason}` : ''}
+                        </div>
+                      )}
                       {rec.primarySize && (
                         <div className="tavi-valve-sizes">
-                          <div className={`tavi-valve-size tavi-valve-size--primary ${rec.fitStatus !== 'in-range' ? 'tavi-valve-size--warning' : ''} ${isSelPrimary ? 'tavi-valve-size--selected' : ''}`}>
+                          <div className={`tavi-valve-size tavi-valve-size--primary ${isSelPrimary ? 'tavi-valve-size--selected' : ''}`}>
                             <div className="tavi-valve-size-row">
                               <span className="tavi-valve-size-num">{rec.primarySize.size}mm</span>
-                              <span className="tavi-valve-size-label">
-                                {rec.fitStatus === 'in-range' ? 'Recommended' : rec.fitStatus === 'oversized' ? 'Max available' : 'Min available'}
-                              </span>
+                              {rec.sizingConfidence === 'ifu-verified' ? (
+                                <span className="tavi-valve-size-label">Recommended</span>
+                              ) : (
+                                <span className="tavi-valve-size-label" style={{ color: '#d29922' }} title="Sizing table not verified against a current region-specific IFU. Research visualization aid, not a device recommendation.">
+                                  Experimental (IFU unverified)
+                                </span>
+                              )}
                               <button
                                 type="button"
                                 className={`tavi-select-btn ${isSelPrimary ? 'tavi-select-btn--active' : ''}`}
@@ -4268,7 +4357,7 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                             <div className={`tavi-valve-size tavi-valve-size--alt ${isSelAlt ? 'tavi-valve-size--selected' : ''}`}>
                               <div className="tavi-valve-size-row">
                                 <span className="tavi-valve-size-num">{rec.alternativeSize.size}mm</span>
-                                <span className="tavi-valve-size-label">Alternative</span>
+                                <span className="tavi-valve-size-label">Alternative (boundary fit)</span>
                                 <button
                                   type="button"
                                   className={`tavi-select-btn tavi-select-btn--alt ${isSelAlt ? 'tavi-select-btn--active' : ''}`}
@@ -4368,13 +4457,16 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                     <span className="tavi-risk-note">{risks.annularRuptureNote}</span>
                   </div>
                 </div>
-                {/* Pacemaker Risk Score */}
-                {pmRisk.score > 0 && (
-                  <div className={`tavi-risk-item tavi-risk--${pmRisk.score >= 5 ? 'high' : pmRisk.score >= 3 ? 'moderate' : 'low'}`}>
-                    <span className="tavi-risk-badge">{pmRisk.score >= 5 ? '🔴' : pmRisk.score >= 3 ? '🟡' : '🟢'}</span>
+                {/* Pacemaker Risk Score; rule-based; missing inputs shown, never assumed favorable */}
+                {(pmRisk.score > 0 || pmRisk.missingInputs.length > 0) && (
+                  <div className={`tavi-risk-item tavi-risk--${pmRisk.score >= 5 ? 'high' : pmRisk.score >= 3 ? 'moderate' : pmRisk.missingInputs.length > 0 ? 'unknown' : 'low'}`}>
+                    <span className="tavi-risk-badge">{pmRisk.score >= 5 ? '🔴' : pmRisk.score >= 3 ? '🟡' : pmRisk.missingInputs.length > 0 ? '⚪' : '🟢'}</span>
                     <div className="tavi-risk-content">
-                      <span className="tavi-risk-title">Pacemaker Risk ({pmRisk.score}/10)</span>
-                      <span className="tavi-risk-note">{pmRisk.factors.join(', ')}</span>
+                      <span className="tavi-risk-title">Pacemaker Risk ({pmRisk.score}/10, rule-based)</span>
+                      {pmRisk.factors.length > 0 && <span className="tavi-risk-note">{pmRisk.factors.join(', ')}</span>}
+                      {pmRisk.missingInputs.length > 0 && (
+                        <span className="tavi-risk-note">Missing inputs: {pmRisk.missingInputs.join('; ')}; score is incomplete.</span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -4447,16 +4539,25 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                             <span className="tavi-deploy-metric-val">{fmt(dr.oversizingPct, 0)}%</span>
                           </div>
                           {dr.coronary.map((c) => {
-                            const clr = c.risk === 'high' ? '#f85149' : c.risk === 'moderate' ? '#d29922' : '#3fb950';
+                            const disp = rimRelationDisplay(c.relation);
                             return (
-                              <div className="tavi-deploy-metric" key={c.side}>
-                                <span className="tavi-deploy-metric-label">{c.side === 'left' ? 'LCO' : 'RCO'} clearance</span>
-                                <span className="tavi-deploy-metric-val" style={{ color: clr }}>{fmt(c.clearanceMm)} mm {riskBadge(c.risk)}</span>
+                              <div className="tavi-deploy-metric" key={c.side} title={c.note}>
+                                <span className="tavi-deploy-metric-label">{c.side === 'left' ? 'LCO' : 'RCO'} rim Δh</span>
+                                <span className="tavi-deploy-metric-val" style={{ color: disp.color }}>{fmt(c.clearanceMm)} mm {disp.badge}</span>
                               </div>
                             );
                           })}
+                          {dr.unmeasuredCoronarySides.map((side) => (
+                            <div className="tavi-deploy-metric" key={`unmeasured-${side}`}>
+                              <span className="tavi-deploy-metric-label">{side === 'left' ? 'LCO' : 'RCO'} rim Δh</span>
+                              <span className="tavi-deploy-metric-val" style={{ color: 'var(--text-muted)' }}>not measured ⚪</span>
+                            </div>
+                          ))}
+                          <div style={{ gridColumn: '1 / -1', fontSize: '0.65rem', color: 'var(--text-muted)', lineHeight: 1.3 }}>
+                            Rim Δh = geometric height difference (ostium − frame rim). Not an obstruction-risk classification; no VTC / cusp / leaflet-calcium input.
+                          </div>
                           <div className="tavi-deploy-metric" style={{ gridColumn: '1 / -1' }}>
-                            <span className="tavi-deploy-metric-label">Paravalvular Leak risk {riskBadge(dr.pvl.band)}</span>
+                            <span className="tavi-deploy-metric-label">PVL indicator (rule-based, unvalidated) {riskBadge(dr.pvl.band)}</span>
                             <span className="tavi-deploy-metric-val">{dr.pvl.score}/100</span>
                           </div>
                           {dr.pvl.factors.length > 0 && (
@@ -4603,17 +4704,17 @@ export const TAVIPanel: React.FC<TAVIPanelProps> = ({
                 <Row label="Threshold" value={`${session.calciumThresholdHU} HU`} />
                 {session.annulusCalcium && (
                   <>
-                    <Row label="Annulus Agatston 2D" value={fmt(session.annulusCalcium.agatstonScore2D, 0)} />
+                    <Row label="Annulus Ca burden 2D (research, non-Agatston)" value={fmt(session.annulusCalcium.researchCalciumScore2D, 0)} />
                     <Row label="Annulus Hyperdense Area" value={`${fmt(session.annulusCalcium.hyperdenseAreaMm2)} mm²`} />
                     <Row label="Annulus Ca Fraction" value={`${fmt(session.annulusCalcium.fractionAboveThreshold * 100, 0)}%`} />
                   </>
                 )}
-                {session.cuspCalciumLCC && <Row label="LCC Agatston 2D" value={fmt(session.cuspCalciumLCC.agatstonScore2D, 0)} />}
-                {session.cuspCalciumRCC && <Row label="RCC Agatston 2D" value={fmt(session.cuspCalciumRCC.agatstonScore2D, 0)} />}
-                {session.cuspCalciumNCC && <Row label="NCC Agatston 2D" value={fmt(session.cuspCalciumNCC.agatstonScore2D, 0)} />}
+                {session.cuspCalciumLCC && <Row label="LCC Ca burden 2D (research)" value={fmt(session.cuspCalciumLCC.researchCalciumScore2D, 0)} />}
+                {session.cuspCalciumRCC && <Row label="RCC Ca burden 2D (research)" value={fmt(session.cuspCalciumRCC.researchCalciumScore2D, 0)} />}
+                {session.cuspCalciumNCC && <Row label="NCC Ca burden 2D (research)" value={fmt(session.cuspCalciumNCC.researchCalciumScore2D, 0)} />}
                 {session.lvotCalcium && (
                   <>
-                    <Row label="LVOT Agatston 2D" value={fmt(session.lvotCalcium.agatstonScore2D, 0)} />
+                    <Row label="LVOT Ca burden 2D (research)" value={fmt(session.lvotCalcium.researchCalciumScore2D, 0)} />
                     <Row label="LVOT Ca Fraction" value={`${fmt(session.lvotCalcium.fractionAboveThreshold * 100, 0)}%`} />
                   </>
                 )}

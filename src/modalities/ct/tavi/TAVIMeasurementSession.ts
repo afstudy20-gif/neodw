@@ -20,7 +20,7 @@ import {
 import { TAVIGeometry } from './TAVIGeometry';
 import { resolveSelectedValve, VALVE_FAMILIES } from './TAVIValveDatabase';
 import { computeDeploymentResult, type DeploymentResult } from './ValveDeployment';
-import { frameProfileFor, positionFrame } from './ValveFrameGeometry';
+import { frameProfileFor, positionFrame, projectedRingHeightRangeMm } from './ValveFrameGeometry';
 import { recommendVivValveSizes, resolveSurgicalBioprosthesis, assessBvf, type VivValveRecommendation } from './VivProsthesisDatabase';
 
 export const TAVIStructureAorticAxis = 'aortic-axis';
@@ -725,21 +725,23 @@ export class TAVIMeasurementSession {
       lines.push('CALCIUM ASSESSMENT');
       lines.push('───────────────────────────────────────────');
       lines.push(`Threshold:        ${this.calciumThresholdHU} HU`);
+      lines.push('Ca burden 2D = research pixel metric on the planning series (fixed 130 HU bands).');
+      lines.push('NOT a standard Agatston score (contrast-enhanced ROI; no per-lesion weighting).');
       if (this.annulusCalcium) {
-        lines.push(`Annulus Agatston (2D): ${r(this.annulusCalcium.agatstonScore2D, 0)}`);
-        lines.push(`Annulus dense frac:    ${r(this.annulusCalcium.fractionAboveThreshold * 100, 1)}%`);
+        lines.push(`Annulus Ca burden 2D (research): ${r(this.annulusCalcium.researchCalciumScore2D, 0)}`);
+        lines.push(`Annulus dense frac (>${this.calciumThresholdHU} HU): ${r(this.annulusCalcium.fractionAboveThreshold * 100, 1)}%`);
       }
       if (this.cuspCalciumLCC || this.cuspCalciumRCC || this.cuspCalciumNCC) {
-        lines.push('Per-cusp Agatston (2D):');
-        lines.push(`  LCC: ${r(this.cuspCalciumLCC?.agatstonScore2D ?? null, 0)}  grade ${this.cuspCalcificationGradeLCC}`);
-        lines.push(`  RCC: ${r(this.cuspCalciumRCC?.agatstonScore2D ?? null, 0)}  grade ${this.cuspCalcificationGradeRCC}`);
-        lines.push(`  NCC: ${r(this.cuspCalciumNCC?.agatstonScore2D ?? null, 0)}  grade ${this.cuspCalcificationGradeNCC}`);
+        lines.push('Per-cusp Ca burden 2D (research):');
+        lines.push(`  LCC: ${r(this.cuspCalciumLCC?.researchCalciumScore2D ?? null, 0)}  grade ${this.cuspCalcificationGradeLCC}`);
+        lines.push(`  RCC: ${r(this.cuspCalciumRCC?.researchCalciumScore2D ?? null, 0)}  grade ${this.cuspCalcificationGradeRCC}`);
+        lines.push(`  NCC: ${r(this.cuspCalciumNCC?.researchCalciumScore2D ?? null, 0)}  grade ${this.cuspCalcificationGradeNCC}`);
       } else {
         lines.push(`Cusp grades — LCC: ${this.cuspCalcificationGradeLCC} | RCC: ${this.cuspCalcificationGradeRCC} | NCC: ${this.cuspCalcificationGradeNCC}`);
       }
       if (this.lvotCalcium) {
-        lines.push(`LVOT Agatston (2D):    ${r(this.lvotCalcium.agatstonScore2D, 0)}`);
-        lines.push(`LVOT dense frac:       ${r(this.lvotCalcium.fractionAboveThreshold * 100, 1)}%`);
+        lines.push(`LVOT Ca burden 2D (research): ${r(this.lvotCalcium.researchCalciumScore2D, 0)}`);
+        lines.push(`LVOT dense frac (>${this.calciumThresholdHU} HU): ${r(this.lvotCalcium.fractionAboveThreshold * 100, 1)}%`);
       }
       lines.push('');
     }
@@ -765,9 +767,15 @@ export class TAVIMeasurementSession {
         lines.push(`  Cover index:        ${r(dep.coverIndexPct)}%  (oversizing ${r(dep.oversizingPct, 0)}% by ${dep.oversizingMetric})`);
         for (const c of dep.coronary) {
           const tag = c.side === 'left' ? 'LCO' : 'RCO';
-          lines.push(`  ${tag} clearance:      ${r(c.clearanceMm)} mm  [${c.risk.toUpperCase()} obstruction risk]`);
+          lines.push(`  ${tag} rim Δh:         ${r(c.clearanceMm)} mm  [${c.relation}]`);
         }
-        lines.push(`  PVL indicator:      ${dep.pvl.score}/100  [${dep.pvl.band.toUpperCase()}]`);
+        for (const side of dep.unmeasuredCoronarySides) {
+          lines.push(`  ${side === 'left' ? 'LCO' : 'RCO'} rim Δh:         not assessable (ostium height not measured)`);
+        }
+        if (dep.coronary.length > 0 || dep.unmeasuredCoronarySides.length > 0) {
+          lines.push('  Rim Δh is a geometric height difference only; not a clinical obstruction-risk classification (no VTC / cusp / leaflet-calcium input).');
+        }
+        lines.push(`  PVL indicator:      ${dep.pvl.score}/100  [${dep.pvl.band.toUpperCase()}]  (rule-based, not outcome-validated)`);
         if (dep.pvl.factors.length > 0) {
           for (const f of dep.pvl.factors) lines.push(`    · ${f}`);
         }
@@ -855,14 +863,14 @@ export class TAVIMeasurementSession {
       rows.push(['Annulus Eccentricity', eccentricity.toFixed(3), '']);
     }
 
-    if (this.annulusCalcium) rows.push(['Annulus Agatston 2D', this.annulusCalcium.agatstonScore2D.toFixed(0), '']);
-    if (this.cuspCalciumLCC) rows.push(['LCC Agatston 2D', this.cuspCalciumLCC.agatstonScore2D.toFixed(0), '']);
-    if (this.cuspCalciumRCC) rows.push(['RCC Agatston 2D', this.cuspCalciumRCC.agatstonScore2D.toFixed(0), '']);
-    if (this.cuspCalciumNCC) rows.push(['NCC Agatston 2D', this.cuspCalciumNCC.agatstonScore2D.toFixed(0), '']);
+    if (this.annulusCalcium) rows.push(['Annulus Ca Burden 2D (research, non-Agatston)', this.annulusCalcium.researchCalciumScore2D.toFixed(0), '']);
+    if (this.cuspCalciumLCC) rows.push(['LCC Ca Burden 2D (research, non-Agatston)', this.cuspCalciumLCC.researchCalciumScore2D.toFixed(0), '']);
+    if (this.cuspCalciumRCC) rows.push(['RCC Ca Burden 2D (research, non-Agatston)', this.cuspCalciumRCC.researchCalciumScore2D.toFixed(0), '']);
+    if (this.cuspCalciumNCC) rows.push(['NCC Ca Burden 2D (research, non-Agatston)', this.cuspCalciumNCC.researchCalciumScore2D.toFixed(0), '']);
     rows.push(['LCC Ca Grade', String(this.cuspCalcificationGradeLCC), '']);
     rows.push(['RCC Ca Grade', String(this.cuspCalcificationGradeRCC), '']);
     rows.push(['NCC Ca Grade', String(this.cuspCalcificationGradeNCC), '']);
-    if (this.lvotCalcium) rows.push(['LVOT Agatston 2D', this.lvotCalcium.agatstonScore2D.toFixed(0), '']);
+    if (this.lvotCalcium) rows.push(['LVOT Ca Burden 2D (research, non-Agatston)', this.lvotCalcium.researchCalciumScore2D.toFixed(0), '']);
 
     if (this.leftCoronaryHeightMm != null) {
       rows.push(['LCA Height', this.leftCoronaryHeightMm.toFixed(1), 'mm']);
@@ -925,11 +933,14 @@ export class TAVIMeasurementSession {
         rows.push(['Oversizing Metric', dep.oversizingMetric, '']);
         for (const c of dep.coronary) {
           const tag = c.side === 'left' ? 'LCO' : 'RCO';
-          rows.push([`${tag} Clearance`, c.clearanceMm.toFixed(1), 'mm']);
-          rows.push([`${tag} Obstruction Risk`, c.risk, '']);
+          rows.push([`${tag} Rim Height Difference (geometric)`, c.clearanceMm.toFixed(1), 'mm']);
+          rows.push([`${tag} Rim-Ostium Relation (geometric, not obstruction risk)`, c.relation, '']);
         }
-        rows.push(['PVL Score', String(dep.pvl.score), '/100']);
-        rows.push(['PVL Band', dep.pvl.band, '']);
+        for (const side of dep.unmeasuredCoronarySides) {
+          rows.push([`${side === 'left' ? 'LCO' : 'RCO'} Rim-Ostium Relation (geometric, not obstruction risk)`, 'not-measured', '']);
+        }
+        rows.push(['PVL Indicator (rule-based, unvalidated)', String(dep.pvl.score), '/100']);
+        rows.push(['PVL Band (rule-based, unvalidated)', dep.pvl.band, '']);
       }
     }
 
@@ -1033,7 +1044,18 @@ export class TAVIMeasurementSession {
       entry.family.type === 'self-expanding',
       entry.size.size,
     );
-    const rings = positionFrame(profile, this.implantDepthMm, this.deploymentRatio);
+    const rings = positionFrame(profile, this.implantDepthMm);
+    // Frame heights live along the deployment axis; ostium heights are measured
+    // against the annulus plane. Project the outflow ring onto that same plane
+    // so both distances share one reference.
+    const deployAxis = this.aorticAxisDirection ?? annulus.planeNormal;
+    const outflowRing = rings[rings.length - 1];
+    const frameOutflowRange = projectedRingHeightRangeMm(
+      outflowRing.heightAboveAnnulusMm,
+      outflowRing.radiusMm,
+      deployAxis,
+      annulus.planeNormal,
+    );
     return computeDeploymentResult({
       family: entry.family,
       size: entry.size,
@@ -1043,7 +1065,11 @@ export class TAVIMeasurementSession {
         minimumDiameterMm: annulus.minimumDiameterMm,
         maximumDiameterMm: annulus.maximumDiameterMm,
       },
-      frameOutflowHeightMm: rings[rings.length - 1].heightAboveAnnulusMm,
+      frameOutflow: {
+        centerHeightMm: frameOutflowRange.centerMm,
+        minRimHeightMm: frameOutflowRange.minMm,
+        maxRimHeightMm: frameOutflowRange.maxMm,
+      },
       coronaryHeights: { left: this.leftCoronaryHeightMm, right: this.rightCoronaryHeightMm },
       calciumGrades: { annulus: this.annulusCalcificationGrade, cusp: this.cuspCalcificationGrade },
     });
